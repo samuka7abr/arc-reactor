@@ -16,6 +16,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -29,6 +30,7 @@ DONE_MIN_SECONDS = float(os.environ.get("TG_AGENTS_DONE_MIN", "300"))
 BOARD_MIN_INTERVAL = float(os.environ.get("TG_AGENTS_BOARD_EVERY", "8"))
 BOARD_HIDE_DONE_AFTER = float(os.environ.get("TG_AGENTS_HIDE_DONE", str(2 * 3600)))
 STATE_DIR = os.path.expanduser("~/.local/state/tg-agents")
+TRANSCRIBE = os.environ.get("TRANSCRIBE_BIN", "/usr/local/bin/transcribe")
 API = f"https://api.telegram.org/bot{TOKEN}"
 
 os.makedirs(STATE_DIR, exist_ok=True)
@@ -435,6 +437,24 @@ def type_text(handle, text, select=None):
     orca("terminal", "send", "--terminal", handle, "--enter")
 
 
+def transcribe_voice(m):
+    """Download a Telegram voice/audio message and transcribe it locally with whisper.cpp."""
+    f = m.get("voice") or m.get("audio")
+    info = tg("getFile", file_id=f["file_id"])
+    if not info.get("ok"):
+        raise RuntimeError("getFile failed")
+    url = f"https://api.telegram.org/file/bot{TOKEN}/{info['result']['file_path']}"
+    tg("sendChatAction", chat_id=OWNER, action="typing")
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "audio" + os.path.splitext(info["result"]["file_path"])[1])
+        with urllib.request.urlopen(url, timeout=60) as r, open(path, "wb") as out:
+            out.write(r.read())
+        p = subprocess.run([TRANSCRIBE, path], capture_output=True, text=True, timeout=900)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.strip()[-300:])
+    return p.stdout.strip()
+
+
 def session_by_short(short):
     for a in list_agents():
         if a["orcaSessionId"].startswith(short):
@@ -481,7 +501,7 @@ def handle_update(u, watcher):
         send("Eu acompanho os agentes do Orca nesta VPS.\n"
              "• O painel fixado no topo mostra todos, editado no lugar.\n"
              "• Só toco quando um agente precisa de você ou termina uma execução longa.\n"
-             "• Responda um aviso para mandar texto ao agente; os botões escolhem opções.\n"
+             "• Responda um aviso com texto ou áudio para mandar ao agente; os botões escolhem opções.\n"
              "• /pausa 60 silencia por 60 min; /pausa 0 volta ao normal.\n"
              "• /painel recria o painel.")
         return
@@ -496,8 +516,19 @@ def handle_update(u, watcher):
         watcher.update_board(time.time(), force=True)
         tg("setMessageReaction", chat_id=OWNER, message_id=m["message_id"], reaction=[{"type": "emoji", "emoji": "👍"}])
         return
+    if not text and (m.get("voice") or m.get("audio")):
+        try:
+            text = transcribe_voice(m)
+        except Exception as e:
+            log("transcribe error", repr(e))
+            send("<i>Não consegui transcrever esse áudio.</i>", silent=True, reply_to=m["message_id"])
+            return
+        if not text:
+            send("<i>Não entendi nada nesse áudio.</i>", silent=True, reply_to=m["message_id"])
+            return
+        send(f"📝 <i>{esc(clip(text, 3500))}</i>", silent=True, reply_to=m["message_id"])
     if not text:
-        send("Por enquanto só texto. Áudio está chegando.", silent=True)
+        send("Mande texto ou áudio.", silent=True)
         return
     rt = m.get("reply_to_message")
     if rt:
