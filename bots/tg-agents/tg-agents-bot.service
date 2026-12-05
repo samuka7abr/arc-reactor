@@ -9,6 +9,7 @@ ExecStart=/usr/bin/python3 -u %h/.local/bin/tg-agents-bot
 Restart=always
 RestartSec=10
 Nice=5
+Environment=TZ=America/Sao_Paulo
 
 [Install]
 WantedBy=default.target
