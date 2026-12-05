@@ -116,9 +116,17 @@ def orca(*args, timeout=30):
         out = json.loads(p.stdout or "{}")
     except json.JSONDecodeError:
         out = {}
-    if p.returncode != 0 and not out.get("result"):
-        raise RuntimeError((p.stderr or p.stdout).strip()[:300])
+    if out.get("ok") is False or (p.returncode != 0 and not out.get("result")):
+        err = out.get("error") or {}
+        raise OrcaError(err.get("code") or "orca_error",
+                        (err.get("message") or p.stderr or p.stdout or "").strip()[:300])
     return out.get("result", {})
+
+
+class OrcaError(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(f"{code}: {message}")
+        self.code = code
 
 
 def list_agents():
@@ -396,15 +404,35 @@ def deliver_text(session, kind, pane, text):
     if not t:
         return "terminal do agente não está aberto"
     handle = t["handle"]
-    menu = parse_menu(screen(handle))
+    scr = screen(handle)
+    menu = parse_menu(scr)
     if menu:
+        # Orca refuses text+Enter in one send while a question is open: pick
+        # "Type something", type the text, then press Enter in a separate send.
+        # Its digit only moves the cursor there; once focused, a digit is typed as text.
         _, _, type_n = menu
         if type_n is None:
             return "o agente está numa pergunta sem opção de texto; use os botões"
-        orca("terminal", "send", "--terminal", handle, "--text", str(type_n))
-        time.sleep(0.6)
-    orca("terminal", "send", "--terminal", handle, "--text", text, "--enter")
+        focused = re.search(rf"^\s*❯\s*{type_n}\.", scr, re.M)
+        type_text(handle, text, select=None if focused else str(type_n))
+        return "enviado"
+    try:
+        orca("terminal", "send", "--terminal", handle, "--text", text, "--enter")
+    except OrcaError as e:
+        if e.code != "agent_prompt_blocked":
+            raise
+        type_text(handle, text)
     return "enviado"
+
+
+def type_text(handle, text, select=None):
+    if select:
+        orca("terminal", "send", "--terminal", handle, "--text", select)
+        time.sleep(0.5)
+    flat = " ".join(text.split())  # a raw newline would submit early
+    orca("terminal", "send", "--terminal", handle, "--text", flat)
+    time.sleep(0.4)
+    orca("terminal", "send", "--terminal", handle, "--enter")
 
 
 def session_by_short(short):
@@ -482,6 +510,9 @@ def handle_update(u, watcher):
     try:
         res = deliver_text(*row, text)
         watcher.menu_sig.pop(row[0], None)
+    except OrcaError as e:
+        log("deliver error", repr(e))
+        res = f"o Orca recusou ({e.code})"
     except Exception as e:
         res = f"erro: {e}"
     if res == "enviado":
