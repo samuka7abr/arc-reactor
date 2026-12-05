@@ -33,7 +33,7 @@ O Ansible entra como o usuário da VPS e usa `sudo` só para arquivos de sistema
 
 | Bot | O que faz |
 | --- | --- |
-| `bots/tg-agents/` | Bot do Telegram que acompanha os agentes do Orca. Mantém um painel fixado, editado no lugar, e só toca quando um agente precisa de você, termina uma execução longa ou para com problema (a última mensagem diz que foi negado ou que não conseguiu, mesmo numa execução curta). Responder ao aviso com texto ou áudio manda a mensagem para o agente (áudio é transcrito na VPS); se só um agente está esperando, nem precisa de reply; os botões escolhem a opção de uma pergunta aberta; `/pausa 60` silencia por uma hora. |
+| `bots/tg-agents/` | Bot do Telegram que acompanha os agentes do Orca. Mantém um painel fixado, editado no lugar, e só toca quando um agente precisa de você, termina uma execução longa ou para com problema (a última mensagem diz que foi negado ou que não conseguiu, mesmo numa execução curta). Responder ao aviso com texto ou áudio manda a mensagem para o agente (áudio é transcrito na VPS); se o Orca já fechou o terminal do agente (só Claude), a resposta o retoma num terminal novo; se só um agente está esperando, nem precisa de reply; os botões escolhem a opção de uma pergunta aberta; `/pausa 60` silencia por uma hora. |
 
 ## Busca no vault
 

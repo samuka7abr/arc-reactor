@@ -6,13 +6,17 @@
   and its options as buttons), when a long run finishes (>= DONE_MIN_SECONDS),
   and when a short run stops because its last message says it got stuck.
 - A reply to a ping is typed into that agent's terminal (or sent to the chat
-  agent). A button press picks that option in the open question.
+  agent). If Orca already closed that terminal, the agent is resumed in a new
+  one (Claude only) and the reply becomes its next message. A button press
+  picks that option in the open question.
 - /pausa <min> makes every ping silent for a while.
 - Only accepts messages from TELEGRAM_OWNER_ID in a private chat.
 """
+import glob
 import html
 import json
 import os
+import pathlib
 import re
 import sqlite3
 import subprocess
@@ -32,6 +36,9 @@ BOARD_MIN_INTERVAL = float(os.environ.get("TG_AGENTS_BOARD_EVERY", "8"))
 BOARD_HIDE_DONE_AFTER = float(os.environ.get("TG_AGENTS_HIDE_DONE", str(2 * 3600)))
 STATE_DIR = os.path.expanduser("~/.local/state/tg-agents")
 TRANSCRIBE = os.environ.get("TRANSCRIBE_BIN", "/usr/local/bin/transcribe")
+RESUME_READY_SECONDS = float(os.environ.get("TG_AGENTS_RESUME_WAIT", "45"))
+IDENTITIES_DB = os.path.expanduser("~/.config/orca/agent-hooks/agent-identities.db")
+CLAUDE_PROJECTS = os.path.expanduser("~/.claude/projects")
 API = f"https://api.telegram.org/bot{TOKEN}"
 
 os.makedirs(STATE_DIR, exist_ok=True)
@@ -301,6 +308,7 @@ class Watcher:
         self.quiet_until = {}  # session -> no waiting pings until (we are typing into it)
         self.engaged = set()   # sessions you just answered: always report their next stop
         self.stuck_sent = {}   # session -> final message already pinged as stuck
+        self.resuming = set()  # session ids and pane keys of agents being resumed: no pings meanwhile
         self.first = True
         self.board_text = None
         self.board_at = 0.0
@@ -320,7 +328,7 @@ class Watcher:
                 self.since[sid] = now
                 if st == "working" and prev in (None, "done"):
                     self.run_start[sid] = now
-            if self.first:
+            if self.first or sid in self.resuming or a.get("paneKey") in self.resuming:
                 continue
             if st in ("waiting", "blocked"):
                 self.notify_waiting(a, prev)
@@ -464,13 +472,13 @@ class Watcher:
 
 # ---------- inbound ----------
 
-def deliver_text(session, kind, pane, text):
+def deliver_text(session, kind, pane, text, watcher=None):
     if kind == "chat":
         orca("agent", "send", f"orca_session_id:{session}", "--text", text)
         return "enviado"
-    t = terminal_for(pane)
+    t = live_terminal(session, pane)
     if not t:
-        return "terminal do agente não está aberto"
+        return resume_agent(session, text, watcher)
     handle = t["handle"]
     scr = screen(handle)
     menu = parse_menu(scr)
@@ -501,6 +509,176 @@ def type_text(handle, text, select=None):
     orca("terminal", "send", "--terminal", handle, "--text", flat)
     time.sleep(0.4)
     orca("terminal", "send", "--terminal", handle, "--enter")
+
+
+# ---------- resume a closed agent ----------
+
+UUID_RE = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.I)
+# Footer hints only Claude's input screen prints (a shell prompt can also start with "❯").
+CLAUDE_FOOTER_HINTS = ("? for shortcuts", "bypass permissions on", "accept edits on", "plan mode on", "to cycle)")
+CLAUDE_DIALOG_HINTS = ("Enter to select", "Enter to confirm")  # a question or dialog is open
+CLAUDE_BUSY_HINTS = ("esc to interrupt",) + CLAUDE_DIALOG_HINTS
+
+
+def live_terminal(session, pane):
+    """The agent's open terminal: its alert's pane, else the one it was resumed into."""
+    for p in (pane, kv_get(f"resumed:{session}")):
+        t = terminal_for(p)
+        if t:
+            return t
+    for a in list_agents():  # resumed some other way (e.g. by hand): same Orca session, new pane
+        if a["orcaSessionId"] == session:
+            t = terminal_for(a.get("paneKey"))
+            if t:
+                return t
+    return None
+
+
+def provider_links(session):
+    """[(agent, provider_session_id)] Orca linked to this Orca session, newest first. Read-only."""
+    try:
+        con = sqlite3.connect(pathlib.Path(IDENTITIES_DB).as_uri() + "?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        return []
+    try:
+        return con.execute("select agent, provider_session_id from provider_links "
+                           "where orca_session_id=? order by rowid desc", (session,)).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+
+
+def claude_transcript(provider_id):
+    """Path of Claude's transcript for a provider session id (newest if several projects have it)."""
+    if not UUID_RE.match(provider_id or ""):
+        return None
+    files = glob.glob(os.path.join(glob.escape(CLAUDE_PROJECTS), "*", provider_id + ".jsonl"))
+    return max(files, key=os.path.getmtime) if files else None
+
+
+def transcript_info(path):
+    """(cwd, title) from a Claude transcript; either may be None.
+
+    `claude --resume` only finds a session from the project it was started in, and the
+    project folder name is the start directory with every non-alphanumeric turned into "-".
+    So prefer the cwd that matches the folder; Bash `cd`s can leave later entries elsewhere.
+    """
+    cwds, title = [], None
+    with open(path, errors="replace") as f:
+        for line in f:
+            if '"cwd"' not in line and '"aiTitle"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(e, dict):
+                continue
+            if isinstance(e.get("cwd"), str) and e["cwd"]:
+                cwds.append(e["cwd"])
+            if isinstance(e.get("aiTitle"), str) and e["aiTitle"].strip():
+                title = e["aiTitle"].strip()
+    slug = os.path.basename(os.path.dirname(path))
+    start = [c for c in cwds if re.sub(r"[^a-zA-Z0-9]", "-", c) == slug]
+    return (start or cwds or [None])[-1], title
+
+
+def claude_ready(scr):
+    """True when Claude sits idle at its input prompt: no run, question or dialog on screen."""
+    if any(h in scr for h in CLAUDE_BUSY_HINTS):
+        return False
+    tail = [l for l in scr.splitlines() if l.strip() and not SEP_RE.match(l.strip())][-6:]
+    return any(h in l for l in tail for h in CLAUDE_FOOTER_HINTS)
+
+
+def resume_agent(session, text, watcher=None):
+    """Open a terminal that resumes a closed agent and send it `text`; returns the reply for Samuel."""
+    links = provider_links(session)
+    claude_ids = [pid for agent, pid in links if agent == "claude"]
+    if not claude_ids:
+        if links:
+            return f"retomar agente do {links[0][0]} ainda não é suportado"
+        return "terminal do agente não está aberto e não achei a sessão dele no Orca para retomar"
+    found = [(claude_transcript(pid), pid) for pid in claude_ids]
+    found = [(path, pid) for path, pid in found if path]
+    if not found:
+        return "terminal do agente não está aberto e a transcrição do Claude não foi encontrada"
+    path, pid = max(found, key=lambda f: os.path.getmtime(f[0]))
+    cwd, title = transcript_info(path)
+    if not cwd:
+        return "terminal do agente não está aberto e a transcrição não diz em qual pasta ele rodava"
+    if not os.path.isdir(cwd):
+        return f"terminal do agente não está aberto e a pasta {cwd} não existe mais"
+    muted = [session]
+    if watcher:
+        watcher.resuming.add(session)
+    try:
+        try:
+            res = orca("terminal", "create", "--worktree", f"path:{cwd}", "--title",
+                       (title or "retomado").lstrip("-")[:60],
+                       "--command", f"claude --resume {pid} --dangerously-skip-permissions", timeout=60)
+        except OrcaError as e:
+            if e.code == "selector_not_found":
+                return f"a pasta {cwd} não está registrada como workspace no Orca; abra o terminal do agente à mão"
+            raise
+        term = res.get("terminal") or {}
+        handle = term.get("handle")
+        if not handle:
+            return "o Orca não devolveu o terminal novo"
+        new_pane = pane_key(term) or next((pane_key(t) for t in orca("terminal", "list").get("terminals", [])
+                                           if t.get("handle") == handle), None)
+        if new_pane:
+            muted.append(new_pane)
+            if watcher:
+                watcher.resuming.add(new_pane)
+        log("resume", session, "->", handle, new_pane)
+        last, ok, deadline = "", 0, time.time() + RESUME_READY_SECONDS
+        while ok < 2 and time.time() < deadline:  # ready on two polls in a row: the TUI is mounted
+            time.sleep(1)
+            try:
+                last = screen(handle)
+            except Exception as e:
+                log("resume screen error", repr(e))
+                continue
+            if "No conversation found" in last:
+                return "abri um terminal, mas o Claude não achou a conversa para retomar"
+            ok = ok + 1 if claude_ready(last) else 0
+        if ok < 2:
+            hint = " (ele abriu uma pergunta no terminal)" if any(h in last for h in CLAUDE_DIALOG_HINTS) else ""
+            return f"abri o terminal do agente, mas o Claude não ficou pronto a tempo{hint}; a mensagem não foi enviada"
+        type_text(handle, text)
+        # After a long idle gap Claude asks (summary or full session?) before it runs the first message.
+        note = ""
+        for _ in range(4):
+            time.sleep(1)
+            try:
+                last = screen(handle)
+            except Exception as e:
+                log("resume screen error", repr(e))
+                continue
+            if "esc to interrupt" in last:
+                break
+            if any(h in last for h in CLAUDE_DIALOG_HINTS):
+                note = "; o Claude abriu uma pergunta antes de rodar (por exemplo, retomar por resumo): responda no terminal"
+                break
+        if new_pane:
+            kv_set(f"resumed:{session}", new_pane)  # replies to the old alerts reach the new terminal
+            for _ in range(5):
+                new = next((a["orcaSessionId"] for a in list_agents() if a.get("paneKey") == new_pane), None)
+                if new:
+                    if new != session and watcher:
+                        watcher.answered(new)  # Orca gave the resumed run a new session id
+                    break
+                time.sleep(1)
+        return "agente retomado e mensagem enviada" + note
+    finally:
+        if watcher:
+            watcher.resuming.difference_update(muted)
+
+
+def pane_key(term):
+    return f"{term['tabId']}:{term['leafId']}" if term.get("tabId") and term.get("leafId") else None
 
 
 def transcribe_voice(m):
@@ -618,7 +796,7 @@ def handle_update(u, watcher):
         a = waiting[0]
         row = (a["orcaSessionId"], a.get("kind"), a.get("paneKey") or "")
     try:
-        res = deliver_text(*row, text)
+        res = deliver_text(*row, text, watcher=watcher)
         watcher.answered(row[0])
     except OrcaError as e:
         log("deliver error", repr(e))
