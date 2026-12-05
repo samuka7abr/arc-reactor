@@ -22,7 +22,7 @@ O Ansible entra como o usuário da VPS e usa `sudo` só para arquivos de sistema
 | Role | O que faz |
 | --- | --- |
 | `ssh_hardening` | SSH só por chave; root sem senha. Valida o arquivo com `sshd -t` antes de trocar. |
-| `claude_guard` | Instala o `claude-guard` como hook `PreToolUse` gerenciado, valendo para toda conta do Claude Code na máquina, inclusive em modo bypass. Bloqueia o que agentes não devem fazer sozinhos: push em main ou com force, `gh pr merge`, PR que não é draft, escrita no Slack, escrita no Linear além de comentário e mudança de status, kubectl/terraform/nuvens, `rm -rf` da home. |
+| `claude_guard` | Instala o `claude-guard` como hook `PreToolUse` gerenciado, valendo para toda conta do Claude Code na máquina, inclusive em modo bypass. Bloqueia o que agentes não devem fazer sozinhos: push em main ou com force, `gh pr merge`, PR que não é draft, escrita no Slack, escrita no Linear além de comentário e mudança de status, `rm -rf` da home. O `gcloud` só roda em modo leitura; kubectl, terraform, gsutil, bq e outras nuvens ficam bloqueados. |
 | `orca` | `orca serve` headless como serviço do usuário, preso ao IP da tailnet. Cria `~/repos` e o registra no Orca como workspace de pasta para os agentes despachados, com um `CLAUDE.md` que explica onde clonar e como abrir PRs. |
 | `backup` | Backup diário com restic para um Hetzner Storage Box às 03:00 (horário de São Paulo). Guarda 7 diários, 4 semanais e 6 mensais. |
 | `whisper` | Transcrição de áudio local: whisper.cpp compilado para a CPU da VPS, modelo `large-v3-turbo` (q5_0) e o comando `transcribe <arquivo>`. O áudio não sai da máquina. |

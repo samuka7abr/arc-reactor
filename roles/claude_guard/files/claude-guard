@@ -84,6 +84,81 @@ check_git_push() {
   done
 }
 
+# ---- gcloud: read commands only. Whatever the parser cannot place is blocked.
+gcloud_read_verb() {
+  case $1 in
+    list|describe|read|tail|get-iam-policy|get-value|get-ancestors) return 0 ;;
+  esac
+  return 1
+}
+
+# `gcloud config ...` forms that are allowed. $1 is "config"; $2... are its non-flag words.
+gcloud_config_ok() {
+  case ${2:-} in
+    list|get|get-value) return 0 ;;
+    configurations)
+      case ${3:-} in list|describe) return 0 ;; esac ;;
+    set)
+      # config set <key> <value>, and nothing else, for a short list of keys.
+      (( $# == 4 )) || return 1
+      case $3 in project|core/project|compute/region|compute/zone|run/region) return 0 ;; esac ;;
+  esac
+  return 1
+}
+
+# Verbs that change state or touch credentials. None may stand in front of the read
+# verb: "gcloud compute instances delete list" deletes an instance named "list".
+gcloud_write_word='create|delete|update|deploy|connect|edit|exec|replace|patch|apply|set|unset|add|remove|rename|move|copy|cp|mv|rm|rsync|ssh|scp|reset|restart|start|stop|suspend|resume|resize|simulate|import|export|cancel|enable|disable|login|logout|revoke|activate|deactivate|print|get|call|invoke|execute|submit|publish|send|attach|detach|undelete|restore|rollback|promote|migrate|upgrade|install|uninstall|access|encrypt|decrypt|sign|generate|purge|truncate|trigger|run|config|auth|components'
+gcloud_write_prefix='create|delete|update|set|unset|add|remove|reset|start|stop|attach|detach|print|get|activate|deactivate|simulate|send|enable|disable|connect|generate|sign|import|export|resize|restart|suspend|resume|submit|execute|invoke|call|migrate|promote|rollback|restore|upgrade|install|uninstall|purge|truncate|trigger'
+gcloud_write_re="^(($gcloud_write_word)\$|($gcloud_write_prefix)-)"
+
+check_gcloud() {
+  # $@ = arguments after "gcloud".
+  # Rule: the first word that is a read verb (list, describe, read, tail, get-iam-policy,
+  # get-value, get-ancestors) must be reached through plain words only, none of them a
+  # write verb. A bare flag may take the next word as its value, so that word is a plain
+  # word that can never be the verb ("gcloud --project list compute instances delete x").
+  # `config`, `auth` and `components` are matched exactly, `info`/`version`/`help` as
+  # top-level commands. Everything else is blocked.
+  local msg="gcloud $* (only gcloud read commands are allowed on the VPS)"
+  local a after_flag=0 help=0 pos=() amb=() cmd=() i w top=1
+  for a in "$@"; do
+    case $a in
+      --flag*) block "$msg" ;;  # --flags-file hides the real arguments; also catches abbreviations
+      --help) help=1; after_flag=0 ;;
+      -*=*) after_flag=0 ;;
+      -*) after_flag=1 ;;
+      *) pos+=("$a"); amb+=("$after_flag"); after_flag=0 ;;
+    esac
+  done
+  # --help / --version print text and run nothing.
+  (( help )) && return 0
+  [[ $* == --version ]] && return 0
+
+  # cmd = words that cannot be a flag value.
+  for (( i = 0; i < ${#pos[@]}; i++ )); do
+    (( amb[i] )) || cmd+=("${pos[i]}")
+  done
+  case ${cmd[0]:-} in
+    info|version|help) return 0 ;;
+    components) [[ ${cmd[*]} == "components list" ]] && return 0; block "$msg" ;;
+    auth) [[ ${cmd[*]} == "auth list" ]] && return 0; block "$msg" ;;
+    config) gcloud_config_ok "${cmd[@]}" && return 0; block "$msg" ;;
+  esac
+
+  for (( i = 0; i < ${#pos[@]}; i++ )); do
+    w=${pos[i]}
+    if (( ! amb[i] )) && gcloud_read_verb "$w"; then return 0; fi
+    [[ $w =~ ^[a-z][a-z0-9-]*$ ]] || block "$msg"
+    if [[ $w =~ $gcloud_write_re ]]; then
+      # "run" (Cloud Run) and "deploy" (Cloud Deploy) are service groups when they come first.
+      (( top )) && [[ $w == run || $w == deploy ]] || block "$msg"
+    fi
+    (( amb[i] )) || [[ $w == alpha || $w == beta ]] || top=0
+  done
+  block "$msg"
+}
+
 while IFS= read -r seg; do
   # shellcheck disable=SC2206
   read -r -a w <<<"$seg"
@@ -104,8 +179,10 @@ while IFS= read -r seg; do
   sub="${args[*]:-}"
 
   case $c in
-    kubectl|terraform|tofu|gcloud|gsutil|bq|argocd|aws|az|doctl|vault)
+    kubectl|terraform|tofu|gsutil|bq|argocd|aws|az|doctl|vault)
       block "$c commands are not allowed on the VPS" ;;
+    gcloud)
+      check_gcloud "${args[@]}" ;;
     helm)
       for a in "${args[@]}"; do
         case $a in install|upgrade|uninstall|delete|rollback|push|registry) block "helm $a (only template/lint and other read-only helm commands)" ;; esac
