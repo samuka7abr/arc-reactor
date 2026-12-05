@@ -1,0 +1,12 @@
+[Unit]
+Description=Local embedding server for the vault index (llama.cpp, bge-m3)
+
+[Service]
+Type=simple
+ExecStart={{ llama_dir }}/build/bin/llama-server -m {{ llama_dir }}/models/{{ vault_embed_model }} --embedding --pooling cls --host 127.0.0.1 --port {{ vault_embed_port }} -c {{ vault_embed_ctx }} -b {{ vault_embed_ubatch }} -ub {{ vault_embed_ubatch }} -t {{ vault_embed_threads }} --parallel {{ vault_embed_parallel }}
+Nice=10
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

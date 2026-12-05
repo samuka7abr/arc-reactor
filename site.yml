@@ -11,3 +11,4 @@
     - { role: backup, tags: [backup] }
     - { role: whisper, tags: [whisper] }
     - { role: tg_agents, tags: [tg_agents] }
+    - { role: vault_index, tags: [vault_index] }

@@ -1,0 +1,16 @@
+# Skipped in check mode: a unit that is not on disk yet cannot be looked up there.
+- name: Restart vault-embed
+  ansible.builtin.systemd_service:
+    name: vault-embed
+    scope: user
+    daemon_reload: true
+    state: restarted
+  when: not ansible_check_mode
+
+- name: Restart vault-index
+  ansible.builtin.systemd_service:
+    name: vault-index
+    scope: user
+    daemon_reload: true
+    state: restarted
+  when: not ansible_check_mode

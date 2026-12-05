@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Managed by Ansible (role vault_index). Defaults can be overridden from the environment.
+set -eu
+: "${VAULT_DIR:={{ vault_index_vault_dir }}}"
+: "${VAULT_INDEX_DB:={{ vault_index_db }}}"
+: "${VAULT_EMBED_URL:={{ vault_index_embed_url }}}"
+export VAULT_DIR VAULT_INDEX_DB VAULT_EMBED_URL
+exec {{ vault_index_venv }}/bin/python {{ vault_index_dir }}/vault_index.py {{ item.args }}"$@"

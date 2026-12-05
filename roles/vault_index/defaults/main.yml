@@ -1,0 +1,23 @@
+# Embedding server (llama.cpp, built from a pinned tag) and its model.
+llama_version: b12432
+llama_dir: /opt/llama.cpp
+llama_build_jobs: 8
+vault_embed_model: bge-m3-q8_0.gguf
+vault_embed_model_url: https://huggingface.co/ggml-org/bge-m3-Q8_0-GGUF/resolve/main/bge-m3-q8_0.gguf
+vault_embed_model_sha256: aa473d51f451a22f0fcf39ba3330c14bed38a385712b1113440f69df4047a173
+vault_embed_port: 8091
+vault_embed_threads: 6
+# -c is split across the slots (8192 tokens each); -ub must cover the longest input.
+# Two slots so a search query is not queued behind a batch of the initial index.
+vault_embed_ctx: 16384
+vault_embed_ubatch: 8192
+vault_embed_parallel: 2
+
+# The indexer and MCP search server (bots/vault-index/).
+vault_index_dir: "{{ vps_home }}/.local/share/vault-index"
+vault_index_venv: "{{ vault_index_dir }}/venv"
+vault_index_vault_dir: "{{ vps_home }}/Downloads/obsidian-vault-starter/vault"
+vault_index_db: "{{ vps_home }}/.cache/vault-index/index.db"
+vault_index_embed_url: "http://127.0.0.1:{{ vault_embed_port }}"
+vault_index_mcp_port: 8765
+vault_index_mcp_url: "http://{{ tailnet_ip }}:{{ vault_index_mcp_port }}/mcp"

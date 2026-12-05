@@ -1,0 +1,20 @@
+[Unit]
+Description=Vault semantic index (indexer and MCP search server)
+After=vault-embed.service
+Wants=vault-embed.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'for i in $(seq 90); do ip -4 -o addr show dev tailscale0 2>/dev/null | grep -q "inet {{ tailnet_ip }}/" && exit 0; sleep 2; done; exit 1'
+ExecStart=%h/.local/bin/vault-index serve
+Environment=VAULT_DIR={{ vault_index_vault_dir }}
+Environment=VAULT_INDEX_DB={{ vault_index_db }}
+Environment=VAULT_EMBED_URL={{ vault_index_embed_url }}
+Environment=VAULT_MCP_HOST={{ tailnet_ip }}
+Environment=VAULT_MCP_PORT={{ vault_index_mcp_port }}
+Nice=10
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

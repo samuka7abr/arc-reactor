@@ -1,0 +1,186 @@
+# Semantic search over the Obsidian vault: a local embedding server (llama.cpp +
+# bge-m3) and the indexer/MCP server in bots/vault-index/. Tag vault_embed applies
+# only the embedding server.
+- name: Build tools
+  become: true
+  ansible.builtin.apt:
+    name: [build-essential, cmake, git]
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+  tags: [vault_embed]
+
+- name: llama.cpp source at the pinned tag
+  become: true
+  ansible.builtin.git:
+    repo: https://github.com/ggml-org/llama.cpp.git
+    dest: "{{ llama_dir }}"
+    version: "{{ llama_version }}"
+    depth: 1
+  register: llama_src
+  tags: [vault_embed]
+
+- name: llama-server binary
+  become: true
+  ansible.builtin.stat:
+    path: "{{ llama_dir }}/build/bin/llama-server"
+  register: llama_bin
+  tags: [vault_embed]
+
+# No OpenSSL or prebuilt web UI: the model is fetched by Ansible and only /v1/embeddings is used.
+- name: Build llama-server for this CPU
+  become: true
+  ansible.builtin.shell: |
+    set -e
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_USE_PREBUILT_UI=OFF
+    nice -n 10 cmake --build build -j {{ llama_build_jobs }} --target llama-server
+  args:
+    chdir: "{{ llama_dir }}"
+  when: not ansible_check_mode and (llama_src.changed or not llama_bin.stat.exists)
+  notify: Restart vault-embed
+  tags: [vault_embed]
+
+- name: Embedding model
+  become: true
+  ansible.builtin.get_url:
+    url: "{{ vault_embed_model_url }}"
+    dest: "{{ llama_dir }}/models/{{ vault_embed_model }}"
+    checksum: "sha256:{{ vault_embed_model_sha256 }}"
+    mode: "0644"
+  # In check mode a fresh clone is not made, so models/ does not exist yet.
+  when: not (ansible_check_mode and llama_src.changed)
+  tags: [vault_embed]
+
+- name: Embedding server unit
+  ansible.builtin.template:
+    src: vault-embed.service.j2
+    dest: "{{ vps_home }}/.config/systemd/user/vault-embed.service"
+    mode: "0644"
+  register: embed_unit
+  notify: Restart vault-embed
+  tags: [vault_embed]
+
+- name: Embedding server enabled and running
+  ansible.builtin.systemd_service:
+    name: vault-embed
+    scope: user
+    enabled: true
+    state: started
+  # In check mode a unit that is not on disk yet cannot be looked up.
+  when: not (ansible_check_mode and embed_unit.changed)
+  tags: [vault_embed]
+
+- name: Python venv support
+  become: true
+  ansible.builtin.apt:
+    name: python3-venv
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+
+- name: Indexer directory
+  ansible.builtin.file:
+    path: "{{ vault_index_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Index database directory
+  ansible.builtin.file:
+    path: "{{ vault_index_db | dirname }}"
+    state: directory
+    mode: "0755"
+
+- name: Indexer requirements
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/bots/vault-index/requirements.txt"
+    dest: "{{ vault_index_dir }}/requirements.txt"
+    mode: "0644"
+  register: index_reqs
+  notify: Restart vault-index
+
+- name: Indexer venv python
+  ansible.builtin.stat:
+    path: "{{ vault_index_venv }}/bin/python"
+  register: index_venv_py
+
+# Not ansible.builtin.pip: with a requirements file it reports changed on every check run.
+- name: Indexer venv with its requirements
+  ansible.builtin.shell: |
+    set -e
+    python3 -m venv {{ vault_index_venv }}
+    {{ vault_index_venv }}/bin/pip install --quiet -r {{ vault_index_dir }}/requirements.txt
+  when: not ansible_check_mode and (index_reqs.changed or not index_venv_py.stat.exists)
+  notify: Restart vault-index
+
+- name: Indexer program
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/bots/vault-index/vault_index.py"
+    dest: "{{ vault_index_dir }}/vault_index.py"
+    mode: "0644"
+  notify: Restart vault-index
+
+- name: vault-index and vault-search commands
+  ansible.builtin.template:
+    src: wrapper.sh.j2
+    dest: "{{ vps_home }}/.local/bin/{{ item.name }}"
+    mode: "0755"
+  loop:
+    - { name: vault-index, args: "" }
+    - { name: vault-search, args: "search " }
+  notify: Restart vault-index
+
+- name: Indexer unit
+  ansible.builtin.template:
+    src: vault-index.service.j2
+    dest: "{{ vps_home }}/.config/systemd/user/vault-index.service"
+    mode: "0644"
+  register: index_unit
+  notify: Restart vault-index
+
+- name: Indexer enabled and running
+  ansible.builtin.systemd_service:
+    name: vault-index
+    scope: user
+    enabled: true
+    state: started
+  when: not (ansible_check_mode and index_unit.changed)
+
+# Register the search server as MCP `vault` for every Claude Code account on the machine
+# (the default ~/.claude.json plus each Orca account profile) and for Codex.
+- name: Orca Claude account profiles
+  ansible.builtin.find:
+    paths: "{{ vps_home }}/.config/orca/claude-profiles"
+    file_type: directory
+    recurse: false
+  register: claude_profiles
+
+- name: Claude config dirs
+  ansible.builtin.set_fact:
+    claude_config_dirs: "{{ [vps_home] + (claude_profiles.files | map(attribute='path') | map('regex_replace', '$', '/home') | list) }}"
+
+# The default account keeps CLAUDE_CONFIG_DIR unset; Orca profiles point it at their home.
+- name: MCP vault registered in Claude
+  ansible.builtin.shell: "{{ '' if item == vps_home else 'CLAUDE_CONFIG_DIR=' ~ (item | quote) ~ ' ' }}{{ vps_home }}/.local/bin/claude mcp get vault"
+  loop: "{{ claude_config_dirs }}"
+  register: claude_mcp_vault
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Register MCP vault in Claude
+  ansible.builtin.shell: "{{ '' if item.item == vps_home else 'CLAUDE_CONFIG_DIR=' ~ (item.item | quote) ~ ' ' }}{{ vps_home }}/.local/bin/claude mcp add --scope user --transport http vault {{ vault_index_mcp_url }}"
+  loop: "{{ claude_mcp_vault.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.rc != 0 or vault_index_mcp_url not in item.stdout
+
+- name: MCP vault registered in Codex
+  ansible.builtin.command: "{{ vps_home }}/.local/bin/codex mcp get vault"
+  register: codex_mcp_vault
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Register MCP vault in Codex
+  ansible.builtin.command: "{{ vps_home }}/.local/bin/codex mcp add vault --url {{ vault_index_mcp_url }}"
+  when: codex_mcp_vault.rc != 0 or vault_index_mcp_url not in codex_mcp_vault.stdout
