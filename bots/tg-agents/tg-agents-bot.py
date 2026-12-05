@@ -3,7 +3,8 @@
 
 - Keeps one pinned board message, edited in place, with one line per agent.
 - Pings only when an agent needs you (waiting/blocked, with the open question
-  and its options as buttons), and when a long run finishes (>= DONE_MIN_SECONDS).
+  and its options as buttons), when a long run finishes (>= DONE_MIN_SECONDS),
+  and when a short run stops because its last message says it got stuck.
 - A reply to a ping is typed into that agent's terminal (or sent to the chat
   agent). A button press picks that option in the open question.
 - /pausa <min> makes every ping silent for a while.
@@ -257,6 +258,39 @@ def minutes(sec):
     return f"{m} min" if m < 60 else f"{m // 60}h{m % 60:02d}"
 
 
+# Phrases (English and Portuguese) that say an agent stopped because it got stuck.
+# Only the start of its final message is searched: that is where it states the outcome.
+STUCK_HEAD_CHARS = 600
+STUCK_RES = [re.compile(p, re.I) for p in (
+    r"permission.{0,40}denied|denied.{0,40}permission",  # also "permission denied"
+    r"(?:been|was|were) denied|denied (?:my|the|by)",
+    r"don.?t ask|dontask",                               # permission mode that denies tool calls
+    r"blocked by",                                       # claude-guard hook says "blocked"
+    r"\bI (?:couldn.?t|could not)\b",
+    r"\bI (?:can.?t|cannot) proceed\b",
+    r"\bunable to\b",
+    r"\bn[ãa]o consegui\b",
+    r"\bn[ãa]o foi poss[íi]vel\b",
+    r"\bbloquead",
+    r"\bnegad",
+    r"\bsem permiss[ãa]o\b",
+)]
+
+
+def looks_stuck(msg):
+    """True when the start of an agent's final message says it could not do the job."""
+    head = (msg or "").strip()[:STUCK_HEAD_CHARS]
+    return any(rx.search(head) for rx in STUCK_RES)
+
+
+def done_text(a, run_seconds, stuck):
+    """Ping text for a stopped agent: ✅ for a normal finish, ⚠️ when it says it got stuck."""
+    msg = clip(a.get("lastAssistantMessage") or "(sem mensagem final)", 700)
+    took = f" <i>({minutes(run_seconds)})</i>" if run_seconds is not None and run_seconds >= 60 else ""
+    head = header(a, "⚠️") + " — <b>parou com problema</b>" if stuck else header(a, "✅")
+    return head + took + "\n\n" + esc(msg) + "\n\n<i>Responda para continuar.</i>"
+
+
 class Watcher:
     def __init__(self):
         self.states = {}       # session -> state
@@ -266,6 +300,7 @@ class Watcher:
         self.menu_sig = {}     # session -> signature of last notified menu/screen
         self.quiet_until = {}  # session -> no waiting pings until (we are typing into it)
         self.engaged = set()   # sessions you just answered: always report their next stop
+        self.stuck_sent = {}   # session -> final message already pinged as stuck
         self.first = True
         self.board_text = None
         self.board_at = 0.0
@@ -294,16 +329,13 @@ class Watcher:
                 started = self.run_start.pop(sid, None)
                 engaged = sid in self.engaged
                 self.engaged.discard(sid)
-                if engaged or (started and now - started >= DONE_MIN_SECONDS):
-                    msg = clip(a.get("lastAssistantMessage") or "(sem mensagem final)", 700)
-                    took = f" <i>({minutes(now - started)})</i>" if started and now - started >= 60 else ""
-                    remember(send(header(a, "✅") + took + "\n\n" + esc(msg)
-                                  + "\n\n<i>Responda para continuar.</i>"), a)
+                self.notify_done(a, started, engaged, now)
             elif st == "working":
                 self.menu_sig.pop(sid, None)
         for sid in list(self.states):
             if sid not in seen:
-                for d in (self.states, self.since, self.run_start, self.agents, self.menu_sig, self.quiet_until):
+                for d in (self.states, self.since, self.run_start, self.agents, self.menu_sig,
+                          self.quiet_until, self.stuck_sent):
                     d.pop(sid, None)
         self.first = False
         self.update_board(now)
@@ -360,6 +392,19 @@ class Watcher:
                 ok = True
         if ok:
             self.board_text, self.board_at = text, now
+
+    def notify_done(self, a, started, engaged, now):
+        """Ping when an agent stops: long runs and answered agents always, short runs only if stuck."""
+        sid = a["orcaSessionId"]
+        msg = a.get("lastAssistantMessage")
+        stuck = looks_stuck(msg)
+        long_run = started is not None and now - started >= DONE_MIN_SECONDS
+        # A flapping state must not ping twice for the same stuck message.
+        if not (engaged or long_run or (stuck and self.stuck_sent.get(sid) != msg)):
+            return
+        if stuck:
+            self.stuck_sent[sid] = msg
+        remember(send(done_text(a, None if started is None else now - started, stuck)), a)
 
     def notify_waiting(self, a, prev):
         sid = a["orcaSessionId"]
@@ -526,7 +571,7 @@ def handle_update(u, watcher):
     if text in ("/start", "/help"):
         send("Eu acompanho os agentes do Orca nesta VPS.\n"
              "• O painel fixado no topo mostra todos, editado no lugar.\n"
-             "• Só toco quando um agente precisa de você ou termina uma execução longa.\n"
+             "• Só toco quando um agente precisa de você, termina uma execução longa ou para com problema.\n"
              "• Responda um aviso com texto ou áudio para mandar ao agente; os botões escolhem opções.\n"
              "• /pausa 60 silencia por 60 min; /pausa 0 volta ao normal.\n"
              "• /painel recria o painel.")
