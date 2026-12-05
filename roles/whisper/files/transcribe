@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# transcribe <audio file> [language]
+# Prints the transcription of any audio ffmpeg can read, as one paragraph.
+# Runs whisper.cpp locally; the audio never leaves the machine.
+set -euo pipefail
+in=${1:?usage: transcribe <audio file> [language]}
+lang=${2:-${WHISPER_LANG:-pt}}
+model=${WHISPER_MODEL:-/opt/whisper.cpp/models/ggml-large-v3-turbo-q5_0.bin}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+ffmpeg -nostdin -loglevel error -i "$in" -ar 16000 -ac 1 -c:a pcm_s16le "$tmp/audio.wav"
+
+# Whisper encodes a fixed 30 s window (1500 frames). For shorter clips, shrink the
+# window to the clip plus a margin: about 2x faster on this CPU, same transcript.
+ctx=()
+dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$tmp/audio.wav")
+frames=$(awk -v d="$dur" 'BEGIN { f = int(d / 30 * 1500) + 128; if (f < 256) f = 256; print f }')
+(( frames < 1500 )) && ctx=(--audio-ctx "$frames")
+
+if ! nice -n 5 /opt/whisper.cpp/build/bin/whisper-cli -m "$model" -l "$lang" -t "${WHISPER_THREADS:-$(nproc)}" \
+    "${ctx[@]}" --no-timestamps --no-prints -f "$tmp/audio.wav" >"$tmp/out.txt" 2>"$tmp/err.txt"; then
+  cat "$tmp/err.txt" >&2
+  exit 1
+fi
+sed -E 's/^[[:space:]]+//; /^$/d' "$tmp/out.txt" | paste -sd' ' -

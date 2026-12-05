@@ -1,0 +1,50 @@
+# Local speech-to-text: whisper.cpp built for this CPU, plus `transcribe <file>`.
+- name: Build tools and ffmpeg
+  become: true
+  ansible.builtin.apt:
+    name: [build-essential, cmake, git, ffmpeg]
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+
+- name: whisper.cpp source at the pinned release
+  become: true
+  ansible.builtin.git:
+    repo: https://github.com/ggml-org/whisper.cpp.git
+    dest: "{{ whisper_dir }}"
+    version: "{{ whisper_version }}"
+    depth: 1
+  register: whisper_src
+
+- name: whisper-cli binary
+  become: true
+  ansible.builtin.stat:
+    path: "{{ whisper_dir }}/build/bin/whisper-cli"
+  register: whisper_bin
+
+- name: Build whisper-cli for this CPU
+  become: true
+  ansible.builtin.shell: |
+    set -e
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DWHISPER_BUILD_TESTS=OFF -DWHISPER_SDL2=OFF
+    nice -n 10 cmake --build build -j {{ whisper_build_jobs }} --target whisper-cli
+  args:
+    chdir: "{{ whisper_dir }}"
+  when: not ansible_check_mode and (whisper_src.changed or not whisper_bin.stat.exists)
+
+- name: Speech model
+  become: true
+  ansible.builtin.get_url:
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{{ whisper_model }}"
+    dest: "{{ whisper_dir }}/models/{{ whisper_model }}"
+    checksum: "sha256:{{ whisper_model_sha256 }}"
+    mode: "0644"
+
+- name: transcribe command
+  become: true
+  ansible.builtin.copy:
+    src: transcribe
+    dest: /usr/local/bin/transcribe
+    owner: root
+    group: root
+    mode: "0755"

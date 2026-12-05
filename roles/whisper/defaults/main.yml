@@ -1,0 +1,5 @@
+whisper_version: v1.9.6
+whisper_dir: /opt/whisper.cpp
+whisper_model: ggml-large-v3-turbo-q5_0.bin
+whisper_model_sha256: 394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2
+whisper_build_jobs: 8

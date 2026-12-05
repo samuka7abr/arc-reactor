@@ -9,4 +9,5 @@
     - { role: claude_guard, tags: [claude_guard] }
     - { role: orca, tags: [orca] }
     - { role: backup, tags: [backup] }
+    - { role: whisper, tags: [whisper] }
     - { role: tg_agents, tags: [tg_agents] }
