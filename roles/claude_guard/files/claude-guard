@@ -24,7 +24,7 @@ if [[ $tool == mcp__* ]]; then
       block "$tool (Gmail/Calendar/Drive tools are not allowed on the VPS)" ;;
     *linear*)
       case $name in
-        get_*|list_*|search_*|extract_images|save_comment) exit 0 ;;
+        get_*|list_*|search_*|extract_images|whoami|save_comment) exit 0 ;;
         # Status change only: an existing issue (id) and its new state, no other field.
         save_issue)
           printf '%s' "$input" | jq -e '.tool_input // {} | has("id") and has("state") and ((keys - ["id","state"]) == [])
