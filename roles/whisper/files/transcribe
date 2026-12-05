@@ -10,16 +10,28 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 ffmpeg -nostdin -loglevel error -i "$in" -ar 16000 -ac 1 -c:a pcm_s16le "$tmp/audio.wav"
 
-# Whisper encodes a fixed 30 s window (1500 frames). For shorter clips, shrink the
-# window to the clip plus a margin: about 2x faster on this CPU, same transcript.
+# Whisper encodes a fixed 30 s window (1500 frames). Clips up to 12 s use half of it
+# (750): about 2x faster on this CPU with the same transcript. Tighter windows made
+# large-v3-turbo repeat sentences and mishear Portuguese, so longer clips keep 1500.
 ctx=()
 dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$tmp/audio.wav")
-frames=$(awk -v d="$dur" 'BEGIN { f = int(d / 30 * 1500) + 128; if (f < 256) f = 256; print f }')
-(( frames < 1500 )) && ctx=(--audio-ctx "$frames")
+if awk -v d="$dur" 'BEGIN { exit !(d <= 12) }'; then ctx=(--audio-ctx 750); fi
 
 if ! nice -n 5 /opt/whisper.cpp/build/bin/whisper-cli -m "$model" -l "$lang" -t "${WHISPER_THREADS:-$(nproc)}" \
     "${ctx[@]}" --no-timestamps --no-prints -f "$tmp/audio.wav" >"$tmp/out.txt" 2>"$tmp/err.txt"; then
   cat "$tmp/err.txt" >&2
   exit 1
 fi
-sed -E 's/^[[:space:]]+//; /^$/d' "$tmp/out.txt" | paste -sd' ' -
+# Whisper sometimes loops on short clips and repeats a sentence; drop consecutive repeats.
+python3 -I - "$tmp/out.txt" <<'PY'
+import re, sys
+text = " ".join(l.strip() for l in open(sys.argv[1], encoding="utf-8") if l.strip())
+out, prev = [], None
+for sent in re.split(r"(?<=[.!?…])\s+", text):
+    key = re.sub(r"\W+", "", sent).lower()
+    if key and key == prev:
+        continue
+    out.append(sent)
+    prev = key
+print(" ".join(out).strip())
+PY
