@@ -1,0 +1,88 @@
+# Not managed here (secrets): /root/.config/restic/password and the Storage Box key
+# /root/.ssh/storagebox_ed25519. The play stops if either is missing.
+- name: Restic and its secrets are in place
+  become: true
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/bin/restic
+    - /root/.config/restic/password
+    - /root/.ssh/storagebox_ed25519
+  register: backup_prereqs
+
+- name: Fail when a prerequisite is missing
+  ansible.builtin.assert:
+    that: item.stat.exists
+    fail_msg: "{{ item.item }} is missing; create it by hand (see README)."
+    quiet: true
+  loop: "{{ backup_prereqs.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Restic directories
+  become: true
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  loop:
+    - /root/.config/restic
+    - /var/cache/restic
+
+- name: Restic environment
+  become: true
+  ansible.builtin.template:
+    src: restic.env.j2
+    dest: /root/.config/restic/env
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: SSH alias for the Storage Box
+  become: true
+  ansible.builtin.template:
+    src: storagebox.ssh_config.j2
+    dest: /root/.ssh/config
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Backup script
+  become: true
+  ansible.builtin.copy:
+    src: backup-restic
+    dest: /usr/local/sbin/backup-restic
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Backup excludes
+  become: true
+  ansible.builtin.copy:
+    src: restic-excludes
+    dest: /etc/restic-excludes
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Backup service and timer
+  become: true
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - backup-restic.service
+    - backup-restic.timer
+  notify: Reload systemd
+
+- name: Backup timer enabled
+  become: true
+  ansible.builtin.systemd_service:
+    name: backup-restic.timer
+    enabled: true
+    state: started
