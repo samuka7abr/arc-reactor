@@ -496,17 +496,25 @@ def handle_update(u, watcher):
         watcher.update_board(time.time(), force=True)
         tg("setMessageReaction", chat_id=OWNER, message_id=m["message_id"], reaction=[{"type": "emoji", "emoji": "👍"}])
         return
-    rt = m.get("reply_to_message")
-    if not rt:
-        send("Responda (reply) a um aviso para mandar ao agente.", silent=True)
-        return
     if not text:
-        send("Por enquanto só texto. Áudio chega junto com o bot de tarefas.", silent=True)
+        send("Por enquanto só texto. Áudio está chegando.", silent=True)
         return
-    row = lookup(rt["message_id"])
-    if not row:
-        send("Não sei de qual agente é esse aviso.", silent=True)
-        return
+    rt = m.get("reply_to_message")
+    if rt:
+        row = lookup(rt["message_id"])
+        if not row:
+            send("Não sei de qual agente é esse aviso.", silent=True)
+            return
+    else:
+        # No reply: route to the only agent waiting on you, if there is exactly one.
+        waiting = [a for a in list_agents() if a.get("state") in ("waiting", "blocked")]
+        if len(waiting) != 1:
+            send("Mais de um agente está esperando você; responda (reply) ao aviso do agente certo."
+                 if waiting else "Nenhum agente está esperando você. Responda (reply) a um aviso para falar com um agente.",
+                 silent=True)
+            return
+        a = waiting[0]
+        row = (a["orcaSessionId"], a.get("kind"), a.get("paneKey") or "")
     try:
         res = deliver_text(*row, text)
         watcher.menu_sig.pop(row[0], None)
