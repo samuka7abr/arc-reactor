@@ -27,12 +27,26 @@ O Ansible entra como o usuário da VPS e usa `sudo` só para arquivos de sistema
 | `backup` | Backup diário com restic para um Hetzner Storage Box às 03:00 (horário de São Paulo). Guarda 7 diários, 4 semanais e 6 mensais. |
 | `whisper` | Transcrição de áudio local: whisper.cpp compilado para a CPU da VPS, modelo `large-v3-turbo` (q5_0) e o comando `transcribe <arquivo>`. O áudio não sai da máquina. |
 | `tg_agents` | Instala o bot de `bots/tg-agents/`. Depende do `whisper` para áudio. |
+| `vault_index` | Busca semântica no vault do Obsidian: servidor de embeddings local (llama.cpp compilado para a CPU da VPS, modelo `bge-m3` q8_0, só em `127.0.0.1`) e o indexador com servidor MCP de `bots/vault-index/`, preso ao IP da tailnet. `--tags vault_embed` aplica só o servidor de embeddings. |
 
 ## Bots
 
 | Bot | O que faz |
 | --- | --- |
 | `bots/tg-agents/` | Bot do Telegram que acompanha os agentes do Orca. Mantém um painel fixado, editado no lugar, e só toca quando um agente precisa de você ou termina uma execução longa. Responder ao aviso com texto ou áudio manda a mensagem para o agente (áudio é transcrito na VPS); se só um agente está esperando, nem precisa de reply; os botões escolhem a opção de uma pergunta aberta; `/pausa 60` silencia por uma hora. |
+
+## Busca no vault
+
+O `vault-index.service` mantém um índice do vault do Obsidian (que chega pelo Syncthing) em `~/.cache/vault-index/index.db`. Cada nota é quebrada por heading e indexada duas vezes: por embedding (`bge-m3`, local) e por palavra (FTS5, sem acento). A busca junta as duas listas; notas de `05-archive/` pesam metade. Uma nota alterada entra no índice uns 30 s depois de o Syncthing gravá-la, e uma varredura por hora pega o que escapar. O índice não vai para o backup: `vault-index sync --full` o recria a partir do vault (cerca de 2 h nesta CPU).
+
+- Na VPS: `vault-search "consulta"`, `vault-index related "Nota"`, `vault-index stats`.
+- Agentes: MCP `vault` (`search_vault`, `related_notes`, `read_note`) em `http://<ip-da-tailnet>:8765/mcp`. O playbook o registra em toda conta do Claude Code da VPS (a padrão e cada perfil do Orca) e no Codex.
+- No notebook, registrar uma vez por conta:
+
+  ```sh
+  claude mcp add --scope user --transport http vault http://<ip-da-tailnet>:8765/mcp
+  codex mcp add vault --url http://<ip-da-tailnet>:8765/mcp
+  ```
 
 ## Segredos
 
