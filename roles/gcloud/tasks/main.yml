@@ -1,0 +1,42 @@
+# Google Cloud CLI from Google's apt repo. Login is manual and never in the repo:
+# `gcloud auth login --no-launch-browser` on the VPS, with your own account.
+# The claude-guard hook limits agents to gcloud read commands.
+- name: Keyrings directory
+  become: true
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Google Cloud apt signing key
+  become: true
+  ansible.builtin.get_url:
+    url: https://packages.cloud.google.com/apt/doc/apt-key.gpg
+    dest: /etc/apt/keyrings/google-cloud.asc
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Google Cloud apt repository
+  become: true
+  ansible.builtin.copy:
+    content: |
+      Types: deb
+      URIs: https://packages.cloud.google.com/apt
+      Suites: cloud-sdk
+      Components: main
+      Signed-By: /etc/apt/keyrings/google-cloud.asc
+    dest: /etc/apt/sources.list.d/google-cloud-sdk.sources
+    owner: root
+    group: root
+    mode: "0644"
+  register: gcloud_repo
+
+- name: Google Cloud CLI
+  become: true
+  ansible.builtin.apt:
+    name: google-cloud-cli
+    state: present
+    update_cache: "{{ gcloud_repo.changed }}"

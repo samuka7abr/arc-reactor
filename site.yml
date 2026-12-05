@@ -7,6 +7,7 @@
   roles:
     - { role: ssh_hardening, tags: [ssh_hardening] }
     - { role: claude_guard, tags: [claude_guard] }
+    - { role: gcloud, tags: [gcloud] }
     - { role: orca, tags: [orca] }
     - { role: backup, tags: [backup] }
     - { role: whisper, tags: [whisper] }
