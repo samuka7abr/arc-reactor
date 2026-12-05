@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# gcp-prom-query: read-only queries against Google Managed Service for Prometheus.
+# GET only. The access token is fetched in here and handed to curl on stdin, so it
+# never shows up in argv, in `ps`, in the agent's command line or in this script's output.
+set -euo pipefail
+set +x  # never trace: the token would end up in the log
+
+usage() {
+  cat <<'USAGE'
+Usage: gcp-prom-query [--project PROJECT] <endpoint> [key=value ...]
+
+Read-only GET against Managed Service for Prometheus (Prometheus HTTP API).
+
+Endpoints:
+  query                    instant query          (query=<promql> [time=<ts>])
+  query_range              range query            (query=<promql> start=<ts> end=<ts> step=<dur>)
+  series                   series by selector     (match[]=<selector> [start=<ts> end=<ts>])
+  labels                   label names
+  label/<name>/values      values of one label
+  metadata                 metric metadata
+
+Each key=value becomes a URL-encoded query-string parameter.
+
+Project: --project, else $GCP_PROM_PROJECT, else `gcloud config get-value project`.
+Needs a logged-in gcloud (`gcloud auth login`); the token is never printed.
+
+Examples:
+  gcp-prom-query query query=up
+  gcp-prom-query --project my-project-123 query_range 'query=rate(http_requests_total[5m])' \
+      start=2026-01-01T00:00:00Z end=2026-01-01T01:00:00Z step=60s
+  gcp-prom-query label/job/values
+USAGE
+}
+
+die() {
+  printf 'gcp-prom-query: %s\n' "$*" >&2
+  exit 2
+}
+
+project=""
+while (( $# )); do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    --project)
+      (( $# >= 2 )) || die "--project needs a value"
+      project=$2
+      shift 2 ;;
+    --project=*) project=${1#--project=}; shift ;;
+    --) shift; break ;;
+    -*) die "unknown option: $1 (see --help)" ;;
+    *) break ;;
+  esac
+done
+
+(( $# )) || { usage >&2; exit 2; }
+endpoint=$1
+shift
+
+case $endpoint in
+  query|query_range|series|labels|metadata) ;;
+  label/*)
+    [[ $endpoint =~ ^label/[a-zA-Z_][a-zA-Z0-9_]*/values$ ]] \
+      || die "bad label endpoint: use label/<name>/values with name matching [a-zA-Z_][a-zA-Z0-9_]*" ;;
+  *) die "unknown endpoint: $endpoint (allowed: query, query_range, series, labels, label/<name>/values, metadata)" ;;
+esac
+
+# Every extra argument is key=value; the key is limited to what the Prometheus API uses
+# (match[] included) so a value can never be read as a curl file reference.
+for kv in "$@"; do
+  [[ $kv =~ ^[a-zA-Z_][a-zA-Z0-9_]*(\[\])?= ]] \
+    || die "bad parameter '$kv': expected key=value (key like query, start, match[])"
+done
+
+if [[ -z $project ]]; then project=${GCP_PROM_PROJECT:-}; fi
+if [[ -z $project ]]; then
+  command -v gcloud >/dev/null 2>&1 || die "gcloud not found and no project given (--project or GCP_PROM_PROJECT)"
+  project=$(gcloud config get-value project 2>/dev/null) || project=""
+fi
+[[ -n $project ]] || die "no project: use --project, GCP_PROM_PROJECT or gcloud config set project"
+[[ $project =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || die "invalid project id: $project"
+
+command -v gcloud >/dev/null 2>&1 || die "gcloud not found"
+command -v curl >/dev/null 2>&1 || die "curl not found"
+
+tok=$(gcloud auth print-access-token) || die "could not get an access token (gcloud auth login?)"
+[[ -n $tok ]] || die "empty access token"
+
+url="https://monitoring.googleapis.com/v1/projects/${project}/location/global/prometheus/api/v1/${endpoint}"
+# -q first: ignore ~/.curlrc. -G puts the --data-urlencode pairs in the query string, so
+# the request is a GET. The Authorization header goes in on stdin (-H @-), never in argv.
+args=(-q -sS -G --fail-with-body --proto '=https' --max-time 60 -H @- "$url")
+for kv in "$@"; do args+=(--data-urlencode "$kv"); done
+
+curl "${args[@]}" <<<"Authorization: Bearer $tok"

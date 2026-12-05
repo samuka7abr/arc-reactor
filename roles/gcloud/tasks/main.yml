@@ -1,6 +1,7 @@
 # Google Cloud CLI from Google's apt repo. Login is manual and never in the repo:
 # `gcloud auth login --no-launch-browser` on the VPS, with your own account.
-# The claude-guard hook limits agents to gcloud read commands.
+# The claude-guard hook limits agents to gcloud read commands (plus gsutil ls/cat/du/stat
+# and bq ls/show/head).
 - name: Keyrings directory
   become: true
   ansible.builtin.file:
@@ -40,3 +41,20 @@
     name: google-cloud-cli
     state: present
     update_cache: "{{ gcloud_repo.changed }}"
+
+- name: curl, for gcp-prom-query
+  become: true
+  ansible.builtin.apt:
+    name: curl
+    state: present
+
+# Managed Prometheus reads (GET only). The script fetches the access token itself and hands
+# it to curl on stdin, so an agent can query metrics without ever seeing the token.
+- name: gcp-prom-query
+  become: true
+  ansible.builtin.copy:
+    src: gcp-prom-query
+    dest: /usr/local/bin/gcp-prom-query
+    owner: root
+    group: root
+    mode: "0755"
