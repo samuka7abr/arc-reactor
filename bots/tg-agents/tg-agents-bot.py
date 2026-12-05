@@ -7,9 +7,8 @@
   when a short run stops because its last message says it got stuck, and when a
   short run stops asking you something or leaving work for you.
 - Every ping is a short pt-BR summary in a fixed format (decision, waiting,
-  stuck, handoff, or just an update), written by `claude -p` (Sonnet, no tools). A
-  "ver original" button sends the agent's raw text. If the summary fails, the
-  ping falls back to the raw text.
+  stuck, handoff, or just an update), written by `claude -p` (Sonnet, no tools).
+  If the summary fails, the ping falls back to the raw text.
 - A reply to a ping is typed into that agent's terminal (or sent to the chat
   agent). If Orca already closed that terminal, the agent is resumed in a new
   one (Claude only) and the reply becomes its next message. A button press
@@ -674,7 +673,7 @@ def alert_body(s, kind, menu):
 
 
 def build_alert(a, s, menu, raw, took, waiting=False, stuck=False):
-    """Telegram alert (text + buttons) for a summary; raw is the agent's original text behind "ver original"."""
+    """Telegram alert (text + buttons) for a summary; raw is the agent's original text (kept for the option buttons)."""
     kind, s = resolve_alert(s, menu, waiting, stuck, raw)
     options = s["options"] if kind == "decision" and not menu else []
     body = "\n".join(alert_body(s, kind, menu))
@@ -691,12 +690,11 @@ def build_alert(a, s, menu, raw, took, waiting=False, stuck=False):
         rows = menu_buttons(a["orcaSessionId"], menu[1])
     else:
         rows = [[{"text": o[:60], "callback_data": f"t:{i}"}] for i, o in enumerate(options)]
-    rows.append([{"text": "ver original", "callback_data": "v"}])
     return Alert(f"{head}{ids}\n\n<i>{hint}</i>", {"inline_keyboard": rows}, raw, options, kind)
 
 
 def send_alert(a, alert):
-    """Send a summary alert; replies to it reach the agent and "ver original" finds its raw text."""
+    """Send a summary alert; replies to it reach the agent and the option buttons find their texts."""
     msg_id = send(alert.text, reply_markup=alert.kb)
     remember(msg_id, a)
     save_alert(msg_id, alert.raw, alert.options)
@@ -1194,17 +1192,12 @@ def session_by_short(short):
     return None
 
 
-def original_row(msg_id):
-    """Footer button row for an alert that kept the agent's original text, else no row."""
-    return [[{"text": "ver original", "callback_data": "v"}]] if alert_row(msg_id) else []
-
-
 def chosen_markup(msg_id, label):
-    return {"inline_keyboard": [[{"text": f"✓ {label}"[:60], "callback_data": "noop"}]] + original_row(msg_id)}
+    return {"inline_keyboard": [[{"text": f"✓ {label}"[:60], "callback_data": "noop"}]]}
 
 
 def send_original(cq):
-    """The "ver original" button: reply to the alert with the agent's raw text."""
+    """The old "ver original" button (alerts sent before it was removed): reply with the agent's raw text."""
     mid = cq.get("message", {}).get("message_id")
     row = alert_row(mid)
     if not row:
@@ -1295,7 +1288,7 @@ def handle_update(u, watcher):
         send("Eu acompanho os agentes do Orca nesta VPS.\n"
              "• O painel fixado no topo mostra todos, editado no lugar.\n"
              "• Só toco quando um agente precisa de você, termina uma execução longa, para com problema ou termina perguntando algo ou deixando coisa pra você.\n"
-             "• Cada aviso é um resumo curto; \"ver original\" manda o texto do agente.\n"
+             "• Cada aviso é um resumo curto do que o agente disse.\n"
              "• Responda um aviso com texto ou áudio para mandar ao agente; os botões escolhem opções.\n"
              "• /pausa 60 silencia por 60 min; /pausa 0 volta ao normal.\n"
              "• /painel recria o painel.")
