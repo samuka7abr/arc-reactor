@@ -4,8 +4,8 @@
 Subcommands:
   sync [--full]    incremental index (re-embeds only notes whose content hash changed)
   serve            initial sync, vault watcher, hourly sweep and the MCP server (one process)
-  search "query"   hybrid search from the shell
-  related "note"   notes linked to or similar to one note
+  search "query"   hybrid search from the shell; --alt "text" is the same query in the other language
+  related "note"   notes linked to or similar to one note (wikilinks and markdown links)
   stats            what is in the index
 
 Environment (nothing else is read):
@@ -17,7 +17,8 @@ Environment (nothing else is read):
                                     listening on loopback behind a proxy (e.g. "box.example.ts.net:*")
   VAULT_EMBED_FAKE=1                hidden: deterministic fake vectors, for tests without the server
 
-Index: notes -> chunks (split by heading) -> FTS5 (bm25) + sqlite-vec (cosine), fused with RRF.
+Index: notes -> chunks (split by heading) -> FTS5 (bm25) + sqlite-vec (cosine). A search fuses three ranked lists
+with RRF: keyword (the terms of the query and of its translation), vector(query) and vector(translation).
 """
 import argparse
 import array
@@ -25,6 +26,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import sqlite3
 import sys
@@ -32,6 +34,7 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,13 +55,30 @@ RRF_K = 60
 CANDIDATES = 50  # per ranking (keyword, vector) before fusion
 ARCHIVE = "05-archive/"
 ARCHIVE_WEIGHT = 0.5
+TITLE_BONUS = 0.6  # added to the normalised score when every content term of the query is in the note's title or name
+TITLE_EXACT_BONUS = 1.0  # ... when the whole query is the note's title or name
+SIM_FLOOR = 0.47  # best cosine similarity below which a query with no keyword evidence is treated as absent (see search())
 DEBOUNCE_S = 30  # re-sync a note this long after its last file event
 SWEEP_S = 3600  # full incremental sweep
 RETRY_S = 300  # retry after a failed sync (embedding server down)
 READ_NOTE_MAX = 200_000
-STOPWORDS = set(
+# Function words, pronouns and generic verbs/adverbs: they must not drive keyword matches (compared without accents).
+_STOP_RAW = (
     "a o as os um uma uns umas de da do das dos em no na nos nas e ou que com para por pra pro se ao aos à "
-    "the an of to in on and or is are for with".split()
+    "num numa nuns numas dum duma pelo pela pelos pelas até entre sem sob mas nem já só mais menos muito muita muitos "
+    "muitas pouco pouca bem mal aqui ali lá aí cá então porque porquê pois como onde quando quanto quanta quantos "
+    "quantas qual quais quem sobre isso isto aquilo essa esse essas esses esta este estas estes aquele aquela "
+    "aqueles aquelas outro outra outros outras mesmo mesma cada toda todos todas algum alguma alguns algumas "
+    "ainda também tambem sempre nunca agora hoje ontem depois antes assim eu tu ele ela nós nos vocês eles "
+    "elas me te lhe lhes meu minha meus minhas seu sua seus suas nosso nossa é são sou foi foram era eram ser sido "
+    "sendo seja sejam está estão estou estava estive esteve estar tem têm tinha tive teve ter tido há havia haver "
+    "faz fazem fez fazer feito deve devem devia dever pode podem poderia poder vai vão ir vem vêm ver "
+    "responder preciso quero queria gostaria "
+    "the an of to in on and or is are for with was were be been being am do does did have has had having "
+    "how what when where which who whom whose why that this these those it its as at by from into onto about "
+    "after before over under can could should would will shall may might must not no nor but if then than so we "
+    "you they he she i me my our your their his her them us there here also just only very more most some any all "
+    "each other such out again still too now today up"
 )
 ATTACHMENT_EXT = (
     ".png .jpg .jpeg .gif .svg .webp .pdf .canvas .excalidraw .mp3 .mp4 .wav .m4a .webm .csv .json".split()
@@ -67,6 +87,15 @@ ATTACHMENT_EXT = (
 
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True)
+
+
+def fold(s):
+    """Casefolded text without accents: how queries, titles and stopwords are compared."""
+    s = unicodedata.normalize("NFKD", s.casefold())
+    return "".join(c for c in s if not unicodedata.combining(c))
+
+
+STOPWORDS = {fold(w) for w in _STOP_RAW.split()}
 
 
 def die(msg):
@@ -173,6 +202,8 @@ COMMENT_RE = re.compile(r"^%%[ \t]*\n.*?^%%[ \t]*$|%%[^\n%]+%%", re.S | re.M)  #
 FENCED_RE = re.compile(r"^(`{3,}|~{3,})[^\n]*\n.*?(?:^\1[^\n]*$|\Z)", re.S | re.M)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 WIKILINK_RE = re.compile(r"!?\[\[([^\[\]|#^]+?)(?:#[^\[\]|]*)?(?:\|[^\[\]]*)?\]\]")
+# [text](target.md), [text](<target with spaces.md>), optional "title"; images (![...]) are not links to notes
+MDLINK_RE = re.compile(r'(?<!!)\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))(?:\s+"[^"\n]*")?\s*\)')
 TAG_RE = re.compile(r"(?<![\w/&#(\[])#([^\W\d][\w/-]*)")
 HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
 FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -238,10 +269,36 @@ def strip_code(text):
     return INLINE_CODE_RE.sub("", FENCED_RE.sub("", text))
 
 
-def extract_links(text):
+def md_link_keys(text, src):
+    """Keys (norm_key form, no .md) of the notes that `text`, the body of note `src`, links to with markdown links.
+    A relative target is resolved against the folder of `src`; a target with a folder is also kept as written
+    (a path from the vault root), because Obsidian can write links either way. URL-encoded characters (%20),
+    anchors and queries are handled; web links, attachments and other file types are ignored."""
+    out, src_dir = [], posixpath.dirname(src)
+    for m in MDLINK_RE.finditer(text):
+        raw = (m.group(1) or m.group(2)).strip()
+        if raw.startswith("#") or re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", raw):  # anchor only, http:, mailto:, ...
+            continue
+        target = urllib.parse.unquote(re.split(r"[#?]", raw, maxsplit=1)[0]).strip().replace("\\", "/")
+        if not target or target.casefold().endswith(tuple(ATTACHMENT_EXT)):
+            continue
+        if "." in posixpath.basename(target) and not target.casefold().endswith(".md"):
+            continue
+        cands = [target.lstrip("/")] if target.startswith("/") else [posixpath.join(src_dir, target)]
+        if src_dir and "/" in target and not target.startswith((".", "/")):
+            cands.append(target)
+        for cand in cands:
+            path = posixpath.normpath(cand)
+            key = "" if path.startswith("..") or path == "." else norm_key(path)
+            if key and key not in out:
+                out.append(key)
+    return out
+
+
+def extract_links(text, src=None):
+    """Link targets of a note: [[wikilink]] names (norm_key form) and, when `src` is given, markdown links."""
     out = []
-    for target in WIKILINK_RE.findall(text):
-        key = norm_key(target)
+    for key in [norm_key(t) for t in WIKILINK_RE.findall(text)] + (md_link_keys(text, src) if src else []):
         if key and not key.endswith(tuple(ATTACHMENT_EXT)) and key not in out:
             out.append(key)
     return out
@@ -389,7 +446,7 @@ def parse_note(rel, data, digest, mtime):
     fm, body, fm_raw = split_frontmatter(raw)
     body = COMMENT_RE.sub("", body)
     scan = strip_code(body)
-    links = extract_links(fm_raw + "\n" + scan)
+    links = extract_links(fm_raw + "\n" + scan, rel)
     tags = extract_tags(fm, scan)
     body = unwrap_wikilinks(body)
     h1, sections = parse_sections(body)
@@ -664,15 +721,30 @@ def run_sync(cfg, emb, full=False, paths=None):
 # ---------- search ----------
 
 
-def fts_query(q):
-    """Every term becomes a quoted phrase, so user text can never be FTS5 syntax. Terms are OR-ed and ranked by bm25."""
+def word_tokens(s):
+    return re.findall(r"\w+", fold(s))
+
+
+def content_tokens(q):
+    """Distinct words of a query that are not stopwords (accents and case ignored)."""
+    return [t for t in dict.fromkeys(word_tokens(q)) if t not in STOPWORDS]
+
+
+def is_stopword(term):
+    return fold(re.sub(r"^\W+|\W+$", "", term)) in STOPWORDS
+
+
+def fts_query(*queries):
+    """Every term becomes a quoted phrase, so user text can never be FTS5 syntax. The terms of all the queries are
+    OR-ed and ranked by bm25. Stopwords are dropped unless the queries have nothing else."""
     terms = []
-    for m in re.finditer(r'"([^"]*)"|(\S+)', q):
-        t = (m.group(1) or m.group(2) or "").replace('"', " ").strip()
-        if re.search(r"\w", t) and t.casefold() not in terms:
-            terms.append(t.casefold())
-    content = [t for t in terms if t not in STOPWORDS]
-    return " OR ".join(f'"{t}"' for t in (content or terms)[:24])
+    for q in queries:
+        for m in re.finditer(r'"([^"]*)"|(\S+)', q or ""):
+            t = (m.group(1) or m.group(2) or "").replace('"', " ").strip()
+            if re.search(r"\w", t) and t.casefold() not in terms:
+                terms.append(t.casefold())
+    content = [t for t in terms if not is_stopword(t)]
+    return " OR ".join(f'"{t}"' for t in (content or terms)[:40])
 
 
 def snippet(text, terms, width=200):
@@ -692,17 +764,71 @@ def knn(conn, vec, k):
     return conn.execute("SELECT rowid, distance FROM chunks_vec WHERE embedding MATCH ? AND k=?", (vec, k)).fetchall()
 
 
-def search(cfg, emb, query, limit=8, archive=True, prefix=None):
+def note_updated(cfg, rel, mtime):
+    """YYYY-MM-DD: the note's frontmatter `updated`, else the modification time of the file."""
+    full = cfg.vault / rel
+    try:
+        with open(full, "rb") as f:
+            head = f.read(16384).decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+        m = re.search(r"\d{4}-\d{2}-\d{2}", as_str(split_frontmatter(head)[0].get("updated")))
+        if m:
+            return m.group(0)
+        mtime = full.stat().st_mtime
+    except OSError:
+        pass
+    return time.strftime("%Y-%m-%d", time.localtime(mtime or 0))
+
+
+def title_bonus(conn, queries, keep):
+    """path -> bonus for notes whose title or file name is the query (exact) or contains all its content words."""
+    full = {" ".join(word_tokens(q)) for q in queries}
+    content = [c for c in map(content_tokens, queries) if c and max(map(len, c)) >= 3]
+    out = {}
+    for path, title in conn.execute("SELECT path, title FROM notes"):
+        if not keep(path):
+            continue
+        bonus = 0.0
+        for name in (title or "", path.rsplit("/", 1)[-1][:-3]):
+            toks = word_tokens(name)
+            if " ".join(toks) in full:
+                bonus = TITLE_EXACT_BONUS
+            elif bonus < TITLE_BONUS and any(set(c) <= set(toks) for c in content):
+                bonus = TITLE_BONUS
+        if bonus:
+            out[path] = bonus * (ARCHIVE_WEIGHT if path.startswith(ARCHIVE) else 1.0)
+    return out
+
+
+def rank_notes(cfg, emb, query, limit=8, archive=True, prefix=None, alt=None):
+    """-> (results, keyword_support, has_similarity). Three ranked lists are fused with RRF: keyword (FTS over the
+    terms of `query` and `alt`), semantic (vector of `query`) and semantic_alt (vector of `alt`, the same query in
+    the other language). keyword_support: some result matched by keyword on enough of the query's content words
+    (all of them when there are one or two, else at least two) to count as evidence that the topic is in the vault."""
     conn = get_conn(cfg)
     prefix = (prefix or "").strip().lstrip("/")
     if prefix.startswith("./"):
         prefix = prefix[2:]
+    query, alt = query.strip(), (alt or "").strip()
+    if not query:
+        query, alt = alt, ""
+    if fold(alt) == fold(query):
+        alt = ""
+    queries = [q for q in (query, alt) if q]
+    if not queries:
+        return [], False, False
 
     def keep(path):
         return path.startswith(prefix) and (archive or not path.startswith(ARCHIVE))
 
-    ranks = []  # chunk ids, best first, one list per retriever
-    match = fts_query(query)
+    def paths_of(ids):
+        out = {}
+        for i in range(0, len(ids), 500):
+            part = ids[i : i + 500]
+            out.update(conn.execute(f"SELECT id, path FROM chunks WHERE id IN ({','.join('?' * len(part))})", part))
+        return out
+
+    lists = {}  # name -> chunk ids, best first
+    match = fts_query(*queries)
     if match:
         conds, args = "", []
         if prefix:
@@ -715,43 +841,100 @@ def search(cfg, emb, query, limit=8, archive=True, prefix=None):
             rows = conn.execute(
                 "SELECT chunks_fts.rowid FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid "
                 "WHERE chunks_fts MATCH ?" + conds + " ORDER BY bm25(chunks_fts, 1.0, 2.0, 2.0) LIMIT ?", [match, *args, CANDIDATES]).fetchall()
-            ranks.append([r[0] for r in rows])
+            lists["keyword"] = [r[0] for r in rows]
         except sqlite3.OperationalError as e:
             log(f"keyword search failed: {e}")
-    if query.strip():
-        try:
-            qv = emb.embed([query.strip()[:1000]], query=True)[0]
-            near = knn(conn, qv, 400 if prefix or not archive else CANDIDATES)  # filters apply after the KNN
-            ids = [r[0] for r in near]
-            paths = {}
-            for i in range(0, len(ids), 500):
-                chunk = ids[i : i + 500]
-                paths.update(conn.execute(
-                    f"SELECT id, path FROM chunks WHERE id IN ({','.join('?' * len(chunk))})", chunk).fetchall())
-            ranks.append([i for i in ids if i in paths and keep(paths[i])][:CANDIDATES])
-        except EmbedError as e:
-            log(f"semantic search unavailable, keyword only: {e}")
-    scores = {}
-    for ranking in ranks:
+    qvecs = []  # (list name, query vector)
+    try:
+        vecs = emb.embed([q[:1000] for q in queries], query=True)
+        qvecs = list(zip(("semantic", "semantic_alt"), vecs))
+        for name, qv in qvecs:
+            ids = [r[0] for r in knn(conn, qv, 400 if prefix or not archive else CANDIDATES)]  # filters apply after the KNN
+            paths = paths_of(ids)
+            lists[name] = [i for i in ids if i in paths and keep(paths[i])][:CANDIDATES]
+    except EmbedError as e:
+        log(f"semantic search unavailable, keyword only: {e}")
+
+    ids = list(dict.fromkeys(i for ranking in lists.values() for i in ranking))
+    owner = paths_of(ids)
+    chunk_score, note_rank = {}, {}  # chunk id -> fused score; list name -> {path: rank among the notes of that list}
+    for name, ranking in lists.items():
+        note_rank[name] = {}
         for rank, cid in enumerate(ranking, 1):
-            scores[cid] = scores.get(cid, 0.0) + 1.0 / (RRF_K + rank)
-    if not scores:
-        return []
-    ids = list(scores)
-    rows = conn.execute(
-        "SELECT c.id, c.path, c.heading, c.text, n.title, n.tags, n.status FROM chunks c "
-        f"JOIN notes n ON n.path = c.path WHERE c.id IN ({','.join('?' * len(ids))})", ids).fetchall()
-    best = {}  # path -> best chunk of that note
-    for cid, path, heading, text, title, tags, status in rows:
-        score = scores[cid] * (ARCHIVE_WEIGHT if path.startswith(ARCHIVE) else 1.0)
-        if path not in best or score > best[path][0]:
-            best[path] = (score, heading, text, title, tags, status)
-    terms = [t for t in re.findall(r"\w+", query) if t.casefold() not in STOPWORDS]
-    top = sorted(best.items(), key=lambda kv: -kv[1][0])[:limit]
-    top_score = 2.0 / (RRF_K + 1)  # first in both rankings = 1.0
-    return [{"path": path, "title": title, "heading": heading, "score": round(score / top_score, 4),
-             "snippet": snippet(text, terms), "tags": json.loads(tags or "[]"), "status": status}
-            for path, (score, heading, text, title, tags, status) in top]
+            chunk_score[cid] = chunk_score.get(cid, 0.0) + 1.0 / (RRF_K + rank)
+            note_rank[name].setdefault(owner[cid], len(note_rank[name]) + 1)
+    base = {}  # path -> RRF over the lists, each list ranking notes (not chunks)
+    for ranks in note_rank.values():
+        for path, rank in ranks.items():
+            base[path] = base.get(path, 0.0) + 1.0 / (RRF_K + rank)
+    bonus = title_bonus(conn, queries, keep)
+    for path in bonus:
+        base.setdefault(path, 0.0)
+    if not base:
+        return [], False, bool(qvecs)
+    top_score = max(len(lists), 1) / (RRF_K + 1)  # first in every list = 1.0
+    final = {p: s / top_score * (ARCHIVE_WEIGHT if p.startswith(ARCHIVE) else 1.0) + bonus.get(p, 0.0)
+             for p, s in base.items()}
+    top = sorted(final, key=lambda p: (-final[p], len(p), p))[:limit]
+
+    marks = ",".join("?" * len(top))
+    notes = {r[0]: r[1:] for r in conn.execute(
+        f"SELECT path, title, tags, status, mtime FROM notes WHERE path IN ({marks})", top)}
+    chunks = {}  # path -> [(chunk id, heading, text)] of the notes that are shown
+    for cid, path, heading, text in conn.execute(
+            f"SELECT id, path, heading, text FROM chunks WHERE path IN ({marks}) ORDER BY id", top):
+        chunks.setdefault(path, []).append((cid, heading, text))
+    sims = {}  # path -> best cosine similarity of any chunk of the note to the query (or its translation)
+    if qvecs:
+        by_chunk = {cid: path for path, cs in chunks.items() for cid, _, _ in cs}
+        cids = list(by_chunk)
+        for _, qv in qvecs:
+            for i in range(0, len(cids), 500):
+                part = cids[i : i + 500]
+                for cid, dist in conn.execute(
+                        f"SELECT rowid, vec_distance_cosine(embedding, ?) FROM chunks_vec "
+                        f"WHERE rowid IN ({','.join('?' * len(part))})", [qv, *part]):
+                    sims[by_chunk[cid]] = max(sims.get(by_chunk[cid], 0.0), 1.0 - dist)
+    need = [1 if len(c) <= 2 else 2 for c in map(content_tokens, queries)]  # a short query needs one term
+    in_kw = set(lists.get("keyword", ()))
+    terms = [t for t in re.findall(r"\w+", " ".join(queries)) if fold(t) not in STOPWORDS]
+    results, supported = [], False
+    for path in top:
+        title, tags, status, mtime = notes[path]
+        cs = chunks[path]
+        matched = [n for n in ("keyword", "semantic", "semantic_alt") if path in note_rank.get(n, ())]
+        if path in bonus and "keyword" not in matched:
+            matched.insert(0, "keyword")  # found by its title
+        best = max(cs, key=lambda c: (chunk_score.get(c[0], 0.0), -c[0]))
+        if "keyword" in matched:  # a keyword match counts as evidence when it covers enough of the query
+            words = set(word_tokens(title))
+            for cid, heading, text in cs:
+                if cid in in_kw:
+                    words.update(word_tokens(f"{heading} {text}"))
+            supported = supported or any(len(c) and sum(t in words for t in c) >= n
+                                         for c, n in zip(map(content_tokens, queries), need))
+        results.append({
+            "path": path, "title": title, "heading": best[1], "score": round(min(final[path], 1.0), 4),
+            "similarity": round(max(sims[path], 0.0), 4) if path in sims else None,
+            "matched": matched, "updated": note_updated(cfg, path, mtime), "archived": path.startswith(ARCHIVE),
+            "area": "/".join(path.split("/")[:-1][:2]), "snippet": snippet(best[2], terms),
+            "tags": json.loads(tags or "[]"), "status": status})
+    return results, supported, bool(qvecs)
+
+
+ID_ONLY_RE = re.compile(r"(?:[A-Za-z]{1,10}[-_ ]?)?\d+(?:[-_.:/]\d+)*")  # ENG-31156, INF-76, 27640, 2026-11-12
+
+
+def search(cfg, emb, query, limit=8, archive=True, prefix=None, alt=None):
+    """Hybrid search (see rank_notes). Returns [] when nothing is relevant: no result matched by keyword on enough of
+    the query, and either the query is just an identifier or date (its embedding says nothing: the neighbours are
+    noise) or no result has a similarity of SIM_FLOOR. Without the embedding server nothing is dropped."""
+    results, supported, has_sim = rank_notes(cfg, emb, query, limit, archive, prefix, alt)
+    if has_sim and not supported:
+        ident = all(ID_ONLY_RE.fullmatch(q.strip()) for q in (query, alt) if q and q.strip())
+        if ident or all((r["similarity"] or 0.0) < SIM_FLOOR for r in results):
+            return []
+    return results
 
 
 def link_index(conn):
@@ -774,8 +957,12 @@ def resolve_link(by_key, dst):
     return None
 
 
+class AmbiguousNote(LookupError):
+    """The reference fits several notes; the message lists them."""
+
+
 def resolve_note(conn, ref):
-    """Note name or path (with or without .md) -> path, or None."""
+    """Note name or path (with or without .md) -> path, or None. Raises AmbiguousNote when several notes fit."""
     key = norm_key(re.sub(r"^\[\[|\]\]$", "", ref.strip()))
     rows = conn.execute("SELECT path, title FROM notes ORDER BY length(path), path").fetchall()
     for match in (
@@ -786,9 +973,23 @@ def resolve_note(conn, ref):
         lambda p, t: key in norm_key(p),
     ):
         hits = [p for p, t in rows if match(p, t)]
-        if hits:
+        if len(hits) == 1:
             return hits[0]
+        if hits:
+            more = f" (and {len(hits) - 10} more)" if len(hits) > 10 else ""
+            raise AmbiguousNote(f"{ref!r} is ambiguous, {len(hits)} notes fit; call again with one of these paths: "
+                                + "; ".join(hits[:10]) + more)
     return None
+
+
+def note_md_keys(cfg, rel):
+    """Markdown links of one note, read from the file (the index only has them for notes indexed since they were supported)."""
+    try:
+        raw = (cfg.vault / rel).read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n")
+    except OSError:
+        return []
+    _, body, fm_raw = split_frontmatter(raw)
+    return md_link_keys(fm_raw + "\n" + strip_code(COMMENT_RE.sub("", body)), rel)
 
 
 def related(cfg, ref, limit=8):
@@ -797,13 +998,21 @@ def related(cfg, ref, limit=8):
     if not path:
         raise LookupError(f"note not found: {ref!r}")
     by_key = link_index(conn)
-    outgoing = [p for p in (resolve_link(by_key, d) for d in json.loads(
-        conn.execute("SELECT links FROM notes WHERE path=?", (path,)).fetchone()[0] or "[]")) if p and p != path]
+
+    def md_target(k):  # a markdown link names its target exactly: no partial-path or name guessing
+        return (by_key.get(k) or [None])[0]
+
+    stored = json.loads(conn.execute("SELECT links FROM notes WHERE path=?", (path,)).fetchone()[0] or "[]")
+    outgoing = [resolve_link(by_key, d) for d in stored] + [md_target(k) for k in note_md_keys(cfg, path)]
+    outgoing = list(dict.fromkeys(p for p in outgoing if p and p != path))
     key = norm_key(path)
     back = [r[0] for r in conn.execute(
         "SELECT DISTINCT src FROM links WHERE src != ? AND (dst = ? OR dst = ? OR "
         "(instr(dst, '/') > 0 AND substr(?, -(length(dst) + 1)) = '/' || dst)) ORDER BY src",
         (path, key, key.rsplit("/", 1)[-1], key))]
+    for (src,) in conn.execute("SELECT path FROM notes WHERE path != ? ORDER BY path", (path,)).fetchall():
+        if src not in back and any(md_target(k) == path for k in note_md_keys(cfg, src)):
+            back.append(src)  # a markdown link from a note that was indexed before they were
     why = {}
     for p in outgoing:
         why.setdefault(p, []).append("link")
@@ -964,30 +1173,54 @@ def build_mcp(cfg, emb):
     from mcp.server.mcpserver.exceptions import ToolError  # its message reaches the model; other errors are masked
 
     mcp = MCPServer("vault", log_level="WARNING", instructions=(
-        "Search and read Samuel's Obsidian vault. Start with search_vault, then read_note on the best paths."))
+        "Search and read Samuel's Obsidian vault (Portuguese and English notes). Workflow: search_vault, then "
+        "read_note on the top 1-3 results only.\n"
+        "- Always pass query_alt: the same query translated to the other language (Portuguese <-> English). "
+        "The vault mixes both, and a note in the other language is otherwise easy to miss.\n"
+        "- Pass path_prefix when the area is obvious: 01-areas/Nexus, 01-areas/Orion or 01-areas/IDP.\n"
+        "- For dates and issue ids, prefer filenames: read_note on the obvious path, or search with the id "
+        "(e.g. \"ENG-27640\").\n"
+        "- Before trusting a fact about the current state, check `updated` and `archived` on the result: old and "
+        "05-archive notes describe the past.\n"
+        "- `matched` with a single list and a low `similarity` (under about 0.5) is a weak hit: confirm it in the "
+        "note. [] means nothing relevant was found; say so instead of guessing.\n"
+        "- related_notes follows links (wikilinks and markdown links) and similarity from one note; an ambiguous "
+        "name returns the candidate paths: call again with a full path."))
 
     @mcp.tool()
-    def search_vault(query: str, limit: int = 8, include_archive: bool = True,
+    def search_vault(query: str, query_alt: str | None = None, limit: int = 8, include_archive: bool = True,
                      path_prefix: str | None = None) -> list[dict]:
-        """Hybrid (semantic + keyword) search over Samuel's Obsidian vault.
+        """Hybrid (keyword + semantic) search over Samuel's Obsidian vault.
 
-        Notes are mostly Portuguese with English technical terms; either language works, and accents are
-        ignored. Returns up to `limit` notes, best first, each with path (relative to the vault root; pass it
-        to read_note), title, heading (the best matching section), snippet, score (1.0 = top in both keyword
-        and semantic ranking), tags and status. Notes under 05-archive/ are history and rank lower; set
-        include_archive=false to leave them out. path_prefix restricts to a folder, e.g. "01-areas/Nexus".
+        ALWAYS pass query_alt: the same query translated to the other language (Portuguese <-> English). The
+        vault mixes Portuguese and English notes, and the server searches with both versions. Accents are
+        ignored. Pass path_prefix when the area is obvious ("01-areas/Nexus", "01-areas/Orion", "01-areas/IDP");
+        otherwise results spill over from other areas. To find a note by date or issue id, search the id
+        itself or read_note the obvious path.
+
+        Returns up to `limit` notes, best first, each with: path (relative to the vault root; pass it to
+        read_note), title, heading (the best matching section), snippet, score (rank fusion, 1.0 = top of every
+        list; not a confidence), similarity (0-1 cosine closeness of the best chunk to the query: 0.6 or more is
+        a strong match, under about 0.5 is weak), matched (which lists found it: keyword, semantic,
+        semantic_alt; only one list plus low similarity is a weak hit), updated (YYYY-MM-DD, frontmatter or
+        file date), archived (true under 05-archive/: history, ranked lower; include_archive=false leaves it
+        out), area (first two folders), tags and status. Read only the top 1-3 and check `updated` and `archived`
+        before trusting a fact about the current state. Returns [] when nothing relevant is found: then say
+        so. path_prefix restricts to a folder.
         """
-        return search(cfg, emb, query, max(1, min(limit, 50)), include_archive, path_prefix)
+        return search(cfg, emb, query, max(1, min(limit, 50)), include_archive, path_prefix, query_alt)
 
     @mcp.tool()
     def related_notes(note: str, limit: int = 8) -> list[dict]:
-        """Notes related to one note in Samuel's Obsidian vault: wikilinks in both directions plus the
-        most semantically similar notes. `note` is a note name ("Factory") or a path relative to the vault
-        root. Each result has path, title, score, via (link, backlink and/or similar), tags and status.
+        """Notes related to one note in Samuel's Obsidian vault: links in both directions ([[wikilinks]] and
+        markdown links) plus the most semantically similar notes. `note` is a note name ("Factory") or a path
+        relative to the vault root. If the name fits several notes (e.g. "AI-CONTEXT") this fails and lists the
+        candidate paths: call again with a full path. Each result has path, title, score, via (link, backlink
+        and/or similar), tags and status.
         """
         try:
             return related(cfg, note, max(1, min(limit, 50)))
-        except LookupError as e:
+        except LookupError as e:  # also AmbiguousNote
             raise ToolError(str(e)) from e
 
     @mcp.tool()
@@ -1036,6 +1269,9 @@ def print_results(rows, fields):
         print(f"{i:>2}. {r['score']:.3f}  {r['path']}")
         print(f"    {r['title']}" + (f" > {r['heading']}" if r.get("heading") else ""))
         if "snippet" in fields:
+            sim = r.get("similarity")
+            print(f"    similarity {'-' if sim is None else format(sim, '.2f')}, matched {'+'.join(r['matched']) or '-'}, "
+                  f"updated {r['updated']}" + (", archived" if r["archived"] else ""))
             print(f"    {r['snippet']}")
         if "via" in fields:
             print(f"    via {', '.join(r['via'])}")
@@ -1064,6 +1300,7 @@ def main():
     sub.add_parser("serve", help="sync, watch the vault and serve MCP")
     s = sub.add_parser("search", help="hybrid search")
     s.add_argument("query")
+    s.add_argument("--alt", help="the same query in the other language (Portuguese <-> English)")
     s.add_argument("-n", type=int, default=8)
     s.add_argument("--json", action="store_true")
     s.add_argument("--no-archive", action="store_true")
@@ -1085,7 +1322,7 @@ def main():
         cmd_stats(cfg)
     elif args.cmd == "search":
         open_index(cfg)
-        rows = search(cfg, emb, args.query, args.n, not args.no_archive, args.path_prefix)
+        rows = search(cfg, emb, args.query, args.n, not args.no_archive, args.path_prefix, args.alt)
         if args.json:
             print(json.dumps(rows, ensure_ascii=False, indent=2))
         else:
