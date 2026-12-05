@@ -149,7 +149,7 @@ SEP_RE = re.compile(r"^[─━-]{20,}$")
 
 
 def parse_menu(scr):
-    """Return (question_text, [(n, label)], type_something_n) for an open AskUserQuestion menu."""
+    """Return (question_text, [(n, label, description)], type_something_n) for an open AskUserQuestion menu."""
     lines = scr.rstrip().splitlines()
     end = None
     for i in range(len(lines) - 1, -1, -1):
@@ -165,22 +165,50 @@ def parse_menu(scr):
             break
     block = lines[start:end]
     opts, question, type_n = [], [], None
+    in_option = False
     for ln in block:
         if SEP_RE.match(ln.strip()):
+            in_option = False
             continue
         m = OPT_RE.match(ln)
         if m:
             n, label = int(m.group(1)), m.group(2)
+            in_option = False
             if label.lower().startswith("type something"):
                 type_n = n
             elif label.lower().startswith("chat about this"):
                 continue
             else:
-                opts.append((n, label))
+                opts.append([n, label, ""])
+                in_option = True
         elif not opts:
             question.append(ln.strip())
+        elif in_option and ln.strip():
+            opts[-1][2] = (opts[-1][2] + " " + ln.strip()).strip()
     q = "\n".join(x for x in question if x)
-    return (q, opts, type_n) if opts else None
+    return (q, [tuple(o) for o in opts], type_n) if opts else None
+
+
+def question_context(session):
+    """Text the agent wrote right before its open question (same turn), if any."""
+    try:
+        entries = orca("agent", "read", f"orca_session_id:{session}", "--limit", "8").get("entries", [])
+    except Exception as e:
+        log("context error", repr(e))
+        return ""
+    texts, first = [], True
+    for e in reversed(entries):
+        if e.get("role") != "assistant":
+            break
+        tools = [t.get("name") for t in (e.get("tools") or [])]
+        if not first and "AskUserQuestion" in tools:
+            break
+        if (e.get("text") or "").strip():
+            texts.append(e["text"].strip())
+            if len(texts) == 2:
+                break
+        first = False
+    return "\n\n".join(reversed(texts))
 
 
 def tail_screen(scr, n=18):
@@ -333,9 +361,17 @@ class Watcher:
         if menu:
             q, opts, type_n = menu
             short = sid.split("-")[0]
-            kb = {"inline_keyboard": [[{"text": f"{n}. {label}"[:60], "callback_data": f"o:{short}:{n}"}] for n, label in opts]}
-            extra = "\n<i>Toque numa opção" + (" ou responda com texto." if type_n else ".") + "</i>"
-            remember(send(header(a, "⏸️") + "\n" + esc(clip(q, 600)) + extra, reply_markup=kb), a)
+            kb = {"inline_keyboard": [[{"text": f"{n}. {label}"[:60], "callback_data": f"o:{short}:{n}"}] for n, label, _ in opts]}
+            ctx = question_context(sid)
+            parts = [header(a, "⏸️")]
+            if ctx:
+                parts.append(esc(clip(ctx, 1500)))
+            q = re.sub(r"^[☐☒✔]\s*\S.*\n", "", q)  # drop the tab chip line ("☐ Ambiente")
+            opt_lines = "\n".join(f"<b>{n}.</b> {esc(label)}" + (f" — <i>{esc(clip(desc, 200))}</i>" if desc else "")
+                                  for n, label, desc in opts)
+            parts.append(f"<b>{esc(clip(q, 600))}</b>\n{opt_lines}")
+            parts.append("<i>Toque numa opção" + (" ou responda com texto para pedir detalhes ou dar outra resposta." if type_n else ".") + "</i>")
+            remember(send("\n\n".join(parts)[:4000], reply_markup=kb), a)
         else:
             msg = a.get("lastAssistantMessage")
             body = esc(clip(msg, 600)) if msg else "<pre>" + esc(tail_screen(scr, 8)[-800:]) + "</pre>"
@@ -398,7 +434,7 @@ def handle_update(u, watcher):
                 tg("answerCallbackQuery", callback_query_id=cq["id"], text="Essa pergunta não está mais aberta")
                 return
             orca("terminal", "send", "--terminal", t["handle"], "--text", n)
-            label = dict(menu[1]).get(int(n), n)
+            label = {o[0]: o[1] for o in menu[1]}.get(int(n), n)
             tg("answerCallbackQuery", callback_query_id=cq["id"], text=f"Escolhido: {label}"[:190])
             m = cq.get("message", {})
             tg("editMessageReplyMarkup", chat_id=OWNER, message_id=m.get("message_id"),
