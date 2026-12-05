@@ -4,8 +4,8 @@ After=network-online.target tailscaled.service
 
 [Service]
 Type=simple
-ExecStartPre=/bin/sh -c 'for i in $(seq 90); do ip -4 -o addr show dev tailscale0 2>/dev/null | grep -q "inet ${TAILNET_IP}/" && exit 0; sleep 2; done; exit 1'
-ExecStart=%h/.local/bin/orca serve --supervise --bind ${TAILNET_IP} --pairing-address ${TAILNET_IP} --refuse-public
+ExecStartPre=/bin/sh -c 'for i in $(seq 90); do ip -4 -o addr show dev tailscale0 2>/dev/null | grep -q "inet {{ tailnet_ip }}/" && exit 0; sleep 2; done; exit 1'
+ExecStart=%h/.local/bin/orca serve --supervise --bind {{ tailnet_ip }} --pairing-address {{ tailnet_ip }} --refuse-public
 Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 Environment=ORCA_TERMINAL_MEMORY_MAX=10G
 Environment=ORCA_TERMINAL_MEMORY_SWAP_MAX=4G

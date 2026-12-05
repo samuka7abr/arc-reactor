@@ -1,0 +1,6 @@
+- name: Restart orca
+  ansible.builtin.systemd_service:
+    name: orca
+    scope: user
+    daemon_reload: true
+    state: restarted

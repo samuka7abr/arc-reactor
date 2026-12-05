@@ -1,0 +1,14 @@
+# Installing Orca itself (~/.local/bin/orca) and pairing are manual; see README.
+- name: Orca headless server unit
+  ansible.builtin.template:
+    src: orca.service.j2
+    dest: "{{ vps_home }}/.config/systemd/user/orca.service"
+    mode: "0664"
+  notify: Restart orca
+
+- name: Orca server enabled and running
+  ansible.builtin.systemd_service:
+    name: orca
+    scope: user
+    enabled: true
+    state: started
