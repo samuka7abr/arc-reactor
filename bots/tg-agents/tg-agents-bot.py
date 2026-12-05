@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Telegram bot that reports Orca agent sessions on this host and relays replies.
 
-- Polls `orca agent list` and notifies on: new agent (silent), waiting/blocked
-  (with the open question and its options as buttons), done (last message).
-- A reply to a notification is typed into that agent's terminal (or sent to
-  the chat agent). A button press picks that option in the open question.
+- Keeps one pinned board message, edited in place, with one line per agent.
+- Pings only when an agent needs you (waiting/blocked, with the open question
+  and its options as buttons), and when a long run finishes (>= DONE_MIN_SECONDS).
+- A reply to a ping is typed into that agent's terminal (or sent to the chat
+  agent). A button press picks that option in the open question.
+- /pausa <min> makes every ping silent for a while.
 - Only accepts messages from TELEGRAM_OWNER_ID in a private chat.
 """
 import html
@@ -23,6 +25,9 @@ TOKEN = os.environ["SAMUEL_AGENTS_BOT"].strip().strip("\"'")
 OWNER = int(os.environ["TELEGRAM_OWNER_ID"])
 ORCA = os.environ.get("ORCA_BIN", os.path.expanduser("~/.local/bin/orca"))
 POLL_SECONDS = float(os.environ.get("TG_AGENTS_POLL", "4"))
+DONE_MIN_SECONDS = float(os.environ.get("TG_AGENTS_DONE_MIN", "300"))
+BOARD_MIN_INTERVAL = float(os.environ.get("TG_AGENTS_BOARD_EVERY", "8"))
+BOARD_HIDE_DONE_AFTER = float(os.environ.get("TG_AGENTS_HIDE_DONE", str(2 * 3600)))
 STATE_DIR = os.path.expanduser("~/.local/state/tg-agents")
 API = f"https://api.telegram.org/bot{TOKEN}"
 
@@ -51,16 +56,33 @@ def tg(method, http_timeout=40, **params):
             return json.load(r)
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")[:300]
-        log("telegram error", method, e.code, body)
-        return {"ok": False}
+        if "not modified" not in body:
+            log("telegram error", method, e.code, body)
+        return {"ok": False, "description": body}
     except Exception as e:  # network blips
         log("telegram error", method, repr(e))
         return {"ok": False}
 
 
+def kv_get(k, default=None):
+    with db_lock:
+        r = db.execute("select v from kv where k=?", (k,)).fetchone()
+    return r[0] if r else default
+
+
+def kv_set(k, v):
+    with db_lock:
+        db.execute("insert or replace into kv values (?, ?)", (k, str(v)))
+        db.commit()
+
+
+def paused():
+    return time.time() < float(kv_get("pause_until", "0"))
+
+
 def send(text, reply_markup=None, silent=False, reply_to=None):
     params = {"chat_id": OWNER, "text": text[:4000], "parse_mode": "HTML",
-              "disable_web_page_preview": True, "disable_notification": silent}
+              "disable_web_page_preview": True, "disable_notification": silent or paused()}
     if reply_markup:
         params["reply_markup"] = reply_markup
     if reply_to:
@@ -179,40 +201,122 @@ def header(a, icon):
 
 # ---------- watcher ----------
 
+STATE_ICON = {"waiting": "⏸️", "blocked": "⏸️", "working": "🔄", "done": "✅"}
+STATE_ORDER = {"waiting": 0, "blocked": 0, "working": 1, "done": 2}
+
+
+def clip(s, n):
+    s = (s or "").strip()
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def hhmm(ts):
+    return time.strftime("%H:%M", time.localtime(ts))
+
+
+def minutes(sec):
+    m = int(sec // 60)
+    return f"{m} min" if m < 60 else f"{m // 60}h{m % 60:02d}"
+
+
 class Watcher:
     def __init__(self):
         self.states = {}       # session -> state
+        self.since = {}        # session -> when it entered its current state
+        self.run_start = {}    # session -> when its current run started (done/new -> working)
+        self.agents = {}       # session -> last agent record
         self.menu_sig = {}     # session -> signature of last notified menu/screen
         self.first = True
+        self.board_text = None
+        self.board_at = 0.0
 
     def tick(self):
+        now = time.time()
         agents = list_agents()
         seen = set()
         for a in agents:
             sid = a["orcaSessionId"]
             seen.add(sid)
+            self.agents[sid] = a
             st = a.get("state")
             prev = self.states.get(sid)
-            self.states[sid] = st
+            if st != prev:
+                self.states[sid] = st
+                self.since[sid] = now
+                if st == "working" and prev in (None, "done"):
+                    self.run_start[sid] = now
             if self.first:
                 continue
-            if prev is None:
-                remember(send(header(a, "▶️") + f"\n<i>{esc(a.get('agent'))} começou</i>", silent=True), a)
             if st in ("waiting", "blocked"):
                 self.notify_waiting(a, prev)
             elif st == "done" and prev != "done":
                 self.menu_sig.pop(sid, None)
-                msg = a.get("lastAssistantMessage") or "(sem mensagem final)"
-                if len(msg) > 3000:
-                    msg = msg[:3000] + "…"
-                remember(send(header(a, "✅") + "\n\n" + esc(msg) + "\n\n<i>Responda para continuar.</i>"), a)
+                started = self.run_start.pop(sid, None)
+                if started and now - started >= DONE_MIN_SECONDS:
+                    msg = clip(a.get("lastAssistantMessage") or "(sem mensagem final)", 700)
+                    remember(send(header(a, "✅") + f" <i>({minutes(now - started)})</i>\n\n" + esc(msg)
+                                  + "\n\n<i>Responda para continuar.</i>"), a)
             elif st == "working":
                 self.menu_sig.pop(sid, None)
         for sid in list(self.states):
             if sid not in seen:
-                self.states.pop(sid, None)
-                self.menu_sig.pop(sid, None)
+                for d in (self.states, self.since, self.run_start, self.agents, self.menu_sig):
+                    d.pop(sid, None)
         self.first = False
+        self.update_board(now)
+
+    def board(self, now=None):
+        now = now or time.time()
+        rows = []
+        for sid, a in self.agents.items():
+            st = self.states.get(sid)
+            if st == "done" and now - self.since.get(sid, now) > BOARD_HIDE_DONE_AFTER:
+                continue
+            rows.append((STATE_ORDER.get(st, 3), -self.since.get(sid, now), sid, a, st))
+        rows.sort()
+        need = sum(1 for r in rows if r[0] == 0)
+        work = sum(1 for r in rows if r[0] == 1)
+        head = f"📋 <b>Agentes</b> · {need} precisam de você · {work} trabalhando"
+        lines = []
+        for _, _, sid, a, st in rows:
+            ws = clip(a.get("workspace") or a.get("repo") or "?", 18)
+            title = clip(a.get("title") or "(sem título)", 38)
+            lines.append(f"{STATE_ICON.get(st, '•')} <b>{esc(ws)}</b> · {esc(title)} <i>{hhmm(self.since.get(sid, now))}</i>")
+        body, shown = [], 0
+        for ln in lines:
+            if len(head) + sum(len(x) + 1 for x in body) + len(ln) > 3800:
+                break
+            body.append(ln)
+            shown += 1
+        if shown < len(lines):
+            body.append(f"<i>+{len(lines) - shown} agentes</i>")
+        pause = f"\n🔕 pausado até {hhmm(float(kv_get('pause_until', '0')))}" if paused() else ""
+        return head + pause + "\n\n" + ("\n".join(body) if body else "<i>Nenhum agente.</i>")
+
+    def update_board(self, now, force=False):
+        text = self.board(now)
+        if text == self.board_text and not force:
+            return
+        if not force and now - self.board_at < BOARD_MIN_INTERVAL:
+            return
+        board_id = kv_get("board_id")
+        ok = False
+        if board_id:
+            r = tg("editMessageText", chat_id=OWNER, message_id=int(board_id), text=text,
+                   parse_mode="HTML", disable_web_page_preview=True)
+            ok = r.get("ok") or "not modified" in r.get("description", "")
+        if not ok:
+            if board_id:
+                tg("unpinChatMessage", chat_id=OWNER, message_id=int(board_id))
+            r = tg("sendMessage", chat_id=OWNER, text=text, parse_mode="HTML",
+                   disable_web_page_preview=True, disable_notification=True)
+            if r.get("ok"):
+                mid = r["result"]["message_id"]
+                kv_set("board_id", mid)
+                tg("pinChatMessage", chat_id=OWNER, message_id=mid, disable_notification=True)
+                ok = True
+        if ok:
+            self.board_text, self.board_at = text, now
 
     def notify_waiting(self, a, prev):
         sid = a["orcaSessionId"]
@@ -230,11 +334,12 @@ class Watcher:
             q, opts, type_n = menu
             short = sid.split("-")[0]
             kb = {"inline_keyboard": [[{"text": f"{n}. {label}"[:60], "callback_data": f"o:{short}:{n}"}] for n, label in opts]}
-            extra = "\n\n<i>Toque numa opção" + (" ou responda com texto." if type_n else ".") + "</i>"
-            remember(send(header(a, "⏸️") + "\n\n" + esc(q) + extra, reply_markup=kb), a)
+            extra = "\n<i>Toque numa opção" + (" ou responda com texto." if type_n else ".") + "</i>"
+            remember(send(header(a, "⏸️") + "\n" + esc(clip(q, 600)) + extra, reply_markup=kb), a)
         else:
-            body = a.get("lastAssistantMessage") or tail_screen(scr)
-            remember(send(header(a, "⏸️") + " <b>precisa de você</b>\n\n<pre>" + esc(body[-3000:]) + "</pre>\n<i>Responda para mandar ao agente.</i>"), a)
+            msg = a.get("lastAssistantMessage")
+            body = esc(clip(msg, 600)) if msg else "<pre>" + esc(tail_screen(scr, 8)[-800:]) + "</pre>"
+            remember(send(header(a, "⏸️") + "\n" + body + "\n<i>Responda para mandar ao agente.</i>"), a)
 
     def run(self):
         while True:
@@ -278,6 +383,9 @@ def handle_update(u, watcher):
         cq = u["callback_query"]
         if cq.get("from", {}).get("id") != OWNER:
             return
+        if cq.get("data") == "noop":
+            tg("answerCallbackQuery", callback_query_id=cq["id"])
+            return
         try:
             _, short, n = cq["data"].split(":")
             a = session_by_short(short)
@@ -293,8 +401,8 @@ def handle_update(u, watcher):
             label = dict(menu[1]).get(int(n), n)
             tg("answerCallbackQuery", callback_query_id=cq["id"], text=f"Escolhido: {label}"[:190])
             m = cq.get("message", {})
-            tg("editMessageReplyMarkup", chat_id=OWNER, message_id=m.get("message_id"), reply_markup={"inline_keyboard": []})
-            send(f"→ <b>{esc(label)}</b>", silent=True, reply_to=m.get("message_id"))
+            tg("editMessageReplyMarkup", chat_id=OWNER, message_id=m.get("message_id"),
+               reply_markup={"inline_keyboard": [[{"text": f"✓ {label}"[:60], "callback_data": "noop"}]]})
             watcher.menu_sig.pop(a["orcaSessionId"], None)
         except Exception as e:
             log("callback error", repr(e))
@@ -306,11 +414,23 @@ def handle_update(u, watcher):
         return
     text = (m.get("text") or "").strip()
     if text in ("/start", "/help"):
-        send("Eu aviso sobre os agentes do Orca nesta VPS.\n• Responda um aviso para mandar texto ao agente.\n• Toque nos botões para escolher opções.\n• /agentes lista o que está rodando.")
+        send("Eu acompanho os agentes do Orca nesta VPS.\n"
+             "• O painel fixado no topo mostra todos, editado no lugar.\n"
+             "• Só toco quando um agente precisa de você ou termina uma execução longa.\n"
+             "• Responda um aviso para mandar texto ao agente; os botões escolhem opções.\n"
+             "• /pausa 60 silencia por 60 min; /pausa 0 volta ao normal.\n"
+             "• /painel recria o painel.")
         return
-    if text == "/agentes":
-        rows = [f"• {esc(a.get('workspace'))} · {esc(a.get('title') or '?')} — <b>{a.get('state')}</b>" for a in list_agents()]
-        send("\n".join(rows) or "Nenhum agente.")
+    if text in ("/painel", "/agentes"):
+        kv_set("board_id", "")
+        watcher.update_board(time.time(), force=True)
+        return
+    if text.startswith("/pausa"):
+        parts = text.split()
+        mins = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 60
+        kv_set("pause_until", time.time() + mins * 60)
+        watcher.update_board(time.time(), force=True)
+        tg("setMessageReaction", chat_id=OWNER, message_id=m["message_id"], reaction=[{"type": "emoji", "emoji": "👍"}])
         return
     rt = m.get("reply_to_message")
     if not rt:
@@ -328,7 +448,10 @@ def handle_update(u, watcher):
         watcher.menu_sig.pop(row[0], None)
     except Exception as e:
         res = f"erro: {e}"
-    send(f"<i>{esc(res)}</i>", silent=True, reply_to=m["message_id"])
+    if res == "enviado":
+        tg("setMessageReaction", chat_id=OWNER, message_id=m["message_id"], reaction=[{"type": "emoji", "emoji": "👍"}])
+    else:
+        send(f"<i>{esc(res)}</i>", silent=True, reply_to=m["message_id"])
 
 
 def inbound(watcher):
