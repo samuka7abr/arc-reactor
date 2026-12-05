@@ -53,6 +53,262 @@ norm=$(printf '%s' "$norm" | sed -E 's/\$\(/\n/g; s/[;&|`(){}]/\n/g')
 
 is_main() { [[ $1 =~ (^|[:/])(main|master)$ ]]; }
 
+# ---- gh: reads and the PR/issue lifecycle are allowed. Merging needs a user request in the
+# transcript. Approvals, repo/secret/release/workflow/auth changes and API writes are blocked.
+gh_scanned=0
+gh_found=0
+
+# Exit status: 0 when the newest real user message in the transcript asks to merge every PR
+# number given ($@), 3 when there is no readable transcript or user message, 4 otherwise.
+# Real user message = type user, not isMeta, no origin key, string content or a content list
+# without tool_result. The file is scanned from its last line backwards.
+gh_merge_asked() {
+  local tp
+  tp=$(printf '%s' "$input" | jq -r '.transcript_path // ""' 2>/dev/null) || return 3
+  [[ -n $tp && -r $tp ]] || return 3
+  python3 -I - "$tp" "$@" <<'PY'
+import json, re, sys
+path, nums = sys.argv[1], sys.argv[2:]
+try:
+    with open(path, "rb") as f:
+        lines = f.read().splitlines()
+except OSError:
+    sys.exit(3)
+text = None
+for raw in reversed(lines):
+    if b'"user"' not in raw:
+        continue
+    try:
+        e = json.loads(raw)
+    except ValueError:
+        continue
+    if not isinstance(e, dict) or e.get("type") != "user" or e.get("isMeta") is True or "origin" in e:
+        continue
+    m = e.get("message")
+    c = m.get("content") if isinstance(m, dict) else None
+    if isinstance(c, str):
+        t = c
+    elif isinstance(c, list):
+        if any(isinstance(i, dict) and i.get("type") == "tool_result" for i in c):
+            continue
+        t = "\n".join(i["text"] for i in c
+                      if isinstance(i, dict) and i.get("type") == "text" and isinstance(i.get("text"), str))
+    else:
+        continue
+    if t.lstrip().startswith("[Request interrupted"):
+        continue
+    text = t
+    break
+if text is None:
+    sys.exit(3)
+if not re.search(r"merg", text, re.I):
+    sys.exit(4)
+for n in nums:
+    if not re.search(r"(^|[^0-9])" + re.escape(n) + r"([^0-9]|$)", text):
+        sys.exit(4)
+sys.exit(0)
+PY
+}
+
+gh_pr_merge() {
+  # $@ = every argument after "gh". Needs an explicit PR (number or URL) the user asked to merge.
+  local a n nums=() re_url='^https?://[^/]+/[^/]+/[^/]+/pull/([0-9]+)([/?#].*)?$' re_num='^#?([0-9]+)$'
+  for a in "$@"; do
+    case $a in --admin|--admin=*) block "gh pr merge --admin" ;; esac
+    if [[ $a =~ $re_url || $a =~ $re_num ]]; then
+      n=${BASH_REMATCH[1]}
+      while [[ $n == 0?* ]]; do n=${n#0}; done
+      nums+=("$n")
+    fi
+  done
+  (( ${#nums[@]} )) || block "gh pr merge without a PR number or URL (only when the last user message asks to merge PR N)"
+  gh_merge_asked "${nums[@]}"
+  case $? in
+    0) return 0 ;;
+    3) block "gh pr merge ${nums[*]} (no readable user message in the transcript; only when the last user message asks to merge PR ${nums[*]})" ;;
+    *) block "gh pr merge ${nums[*]} (only when the last user message asks to merge PR ${nums[*]})" ;;
+  esac
+}
+
+gh_pr_review() {
+  # $@ = every argument after "gh". Only a plain comment review: no approve, no request-changes.
+  local a cl ch i comment=0
+  for a in "$@"; do
+    case $a in
+      --approve|--approve=*|--request-changes|--request-changes=*)
+        block "gh pr review $a (approve and request-changes are not allowed)" ;;
+      --comment|--comment=true) comment=1 ;;
+      --*) ;;
+      -?*)
+        cl=${a#-}
+        for (( i = 0; i < ${#cl}; i++ )); do
+          ch=${cl:i:1}
+          case $ch in
+            a|r) block "gh pr review $a (approve and request-changes are not allowed)" ;;
+            c) comment=1 ;;
+            b|F) break ;;  # the rest of the word is the flag's value
+          esac
+        done ;;
+    esac
+  done
+  (( comment )) || block "gh pr review without --comment (approve and request-changes are not allowed)"
+}
+
+gh_api() {
+  # $@ = arguments after "api". Reads are allowed; the only write is a comment POST.
+  local a expect="" ep="" method="" body=0 file=0 input=0 cl ch rest i re
+  for a in "$@"; do
+    if [[ -n $expect ]]; then
+      case $expect in
+        X) method=${a#=} ;;
+        f) body=1; [[ $a == *=@* ]] && file=1 ;;
+      esac
+      expect=""
+      continue
+    fi
+    case $a in
+      --method=*) method=${a#--method=} ;;
+      --method) expect=X ;;
+      --field=*|--raw-field=*) body=1; [[ $a == *=@* ]] && file=1 ;;
+      --field|--raw-field) expect=f ;;
+      --input=*) body=1; input=1 ;;
+      --input) body=1; input=1; expect=o ;;
+      --header|--jq|--template|--preview|--hostname|--cache) expect=o ;;
+      --*) ;;
+      -?*)
+        cl=${a#-}
+        for (( i = 0; i < ${#cl}; i++ )); do
+          ch=${cl:i:1}; rest=${cl:i+1}
+          case $ch in
+            X) method=${rest#=}; [[ -z $rest ]] && expect=X; break ;;
+            f|F) body=1
+              if [[ -n $rest ]]; then [[ $rest == *=@* ]] && file=1; else expect=f; fi
+              break ;;
+            H|q|t|p) [[ -z $rest ]] && expect=o; break ;;
+          esac
+        done ;;
+      *) [[ -z $ep ]] && ep=$a ;;
+    esac
+  done
+  method=${method^^}
+  if [[ -z $method ]]; then
+    if (( body )); then method=POST; else method=GET; fi
+  fi
+  case $method in
+    GET|HEAD|POST) ;;
+    *) block "gh api -X $method (API writes other than comments)" ;;
+  esac
+  if [[ ${ep#/} == graphql ]]; then
+    # Queries are reads. A mutation, or a query the guard cannot read, is not.
+    (( input )) && block "gh api graphql --input (the query cannot be inspected)"
+    (( file )) && block "gh api graphql with a field read from a file (the query cannot be inspected)"
+    [[ ${cmd,,} == *mutation* ]] && block "gh api graphql mutation"
+    return 0
+  fi
+  [[ $method == POST ]] || return 0
+  re='^/?repos/[^/]+/[^/]+/(issues/[0-9]+/comments|pulls/[0-9]+/comments|pulls/[0-9]+/comments/[0-9]+/replies)$'
+  [[ $ep =~ $re ]] || block "gh api POST ${ep:-?} (only issue and PR comments may be posted through gh api)"
+}
+
+# Verb must be one of $3... (a missing verb only prints help). $1 = group, $2 = verb.
+gh_only() {
+  local g=$1 v=$2 ok
+  shift 2
+  [[ -z $v ]] && return 0
+  for ok in "$@"; do [[ $v == "$ok" ]] && return 0; done
+  block "gh $g $v (on the VPS only: gh $g ${*// /|})"
+}
+
+check_gh() {
+  # $@ = arguments after "gh". Group and verb are the first two words; -R/--repo and its
+  # value may sit anywhere in front of the verb ("gh pr -R o/r merge 5").
+  local a i=0 skip=0 pos=() idx=() group verb from
+  for a in "$@"; do
+    i=$((i+1))
+    if (( skip )); then skip=0; continue; fi
+    case $a in
+      -R|--repo) skip=1 ;;
+      -*) ;;
+      *) pos+=("$a"); idx+=("$i") ;;
+    esac
+  done
+  group=${pos[0]:-}
+  verb=${pos[1]:-}
+  case $group in
+    api)
+      from=$(( ${idx[0]} + 1 ))
+      gh_api "${@:from}" ;;
+    pr)
+      case $verb in
+        merge) gh_pr_merge "$@" ;;
+        review) gh_pr_review "$@" ;;
+      esac ;;
+    issue)
+      case $verb in delete|transfer) block "gh issue $verb" ;; esac ;;
+    repo)
+      case $verb in
+        delete|edit|archive|unarchive|rename) block "gh repo $verb" ;;
+        deploy-key) [[ ${pos[2]:-} == list || -z ${pos[2]:-} ]] || block "gh repo deploy-key ${pos[2]}" ;;
+      esac ;;
+    secret) gh_only secret "$verb" list ;;
+    variable) gh_only variable "$verb" list get ;;
+    release) gh_only release "$verb" list view download verify verify-asset ;;
+    ruleset|rs) gh_only ruleset "$verb" list view check ;;
+    workflow) gh_only workflow "$verb" list view ;;
+    run) gh_only run "$verb" list view watch download rerun ;;
+    cache) gh_only cache "$verb" list ;;
+    ssh-key|gpg-key) gh_only "$group" "$verb" list ;;
+    extension|extensions|ext) gh_only extension "$verb" list search browse ;;
+    alias) gh_only alias "$verb" list ;;
+    config) gh_only config "$verb" get list ;;
+    auth)
+      gh_only auth "$verb" status
+      if [[ $verb == status ]]; then
+        for a in "$@"; do
+          case $a in
+            --show-token|--show-token=*) block "gh auth status $a (prints the token)" ;;
+            --*) ;;
+            -?*) [[ ${a#-} == *t* ]] && block "gh auth status $a (prints the token)" ;;
+          esac
+        done
+      fi ;;
+  esac
+}
+
+# gh runs on its own split of the command, not on the shared one below. That one cuts at every
+# newline and at ( ) { } , which drops the flags that follow a backslash continuation, a
+# "repos/{owner}/{repo}" placeholder or a "(" in a body. Here backslash-newline is joined and
+# only ; & | ` and $( separate commands. Runs once per command line.
+gh_scan() {
+  local j seg w n
+  j=${cmd//\\$'\n'/ }
+  j=${j//\'/ }
+  j=${j//\"/ }
+  j=$(printf '%s' "$j" | sed -E 's/\$\(/\n/g; s/[;&|`]/\n/g')
+  gh_found=0
+  while IFS= read -r seg; do
+    read -r -a w <<<"$seg"
+    while (( ${#w[@]} )); do
+      case ${w[0]} in
+        sudo|env|command|exec|time|nohup|nice|ionice|if|elif|while|until|then|else|do|!|xargs) w=("${w[@]:1}")
+          while (( ${#w[@]} )) && [[ ${w[0]} == -* ]]; do w=("${w[@]:1}"); done ;;
+        timeout) w=("${w[@]:2}") ;;
+        bash|sh|zsh|dash) if [[ ${w[1]:-} == -*c* ]]; then w=("${w[@]:2}"); else break; fi ;;
+        [A-Za-z_]*=*) w=("${w[@]:1}") ;;
+        '('|'{') w=("${w[@]:1}") ;;
+        '('?*|'{'?*) w[0]=${w[0]:1} ;;
+        *) break ;;
+      esac
+    done
+    (( ${#w[@]} )) || continue
+    [[ ${w[0]##*/} == gh ]] || continue
+    n=${#w[@]}
+    while (( n > 1 )) && [[ ${w[n-1]} == *[\)\}] ]]; do w[n-1]=${w[n-1]%?}; done
+    gh_found=1
+    check_gh "${w[@]:1}"
+  done <<<"$j"
+}
+
 check_git_push() {
   # $@ = arguments after "push"
   local a pos=() skip=0
@@ -87,7 +343,10 @@ check_git_push() {
 # ---- gcloud: read commands only. Whatever the parser cannot place is blocked.
 gcloud_read_verb() {
   case $1 in
-    list|describe|read|tail|get-iam-policy|get-value|get-ancestors) return 0 ;;
+    list|describe|read|tail|ls|cat|search-all-resources|search-all-iam-policies|analyze-iam-policy) return 0 ;;
+    # get-credentials writes the kubeconfig: never a read verb (the get- write prefix blocks it).
+    get-credentials*) return 1 ;;
+    get-*) [[ $1 =~ ^get-[a-z][a-z0-9-]*$ ]] && return 0 ;;
   esac
   return 1
 }
@@ -114,9 +373,9 @@ gcloud_write_re="^(($gcloud_write_word)\$|($gcloud_write_prefix)-)"
 
 check_gcloud() {
   # $@ = arguments after "gcloud".
-  # Rule: the first word that is a read verb (list, describe, read, tail, get-iam-policy,
-  # get-value, get-ancestors) must be reached through plain words only, none of them a
-  # write verb. A bare flag may take the next word as its value, so that word is a plain
+  # Rule: the first word that is a read verb (list, describe, read, tail, ls, cat,
+  # search-all-resources, search-all-iam-policies, analyze-iam-policy, and any get-* except
+  # get-credentials) must be reached through plain words only, none of them a write verb. A bare flag may take the next word as its value, so that word is a plain
   # word that can never be the verb ("gcloud --project list compute instances delete x").
   # `config`, `auth` and `components` are matched exactly, `info`/`version`/`help` as
   # top-level commands. Everything else is blocked.
@@ -159,6 +418,52 @@ check_gcloud() {
   block "$msg"
 }
 
+# ---- gsutil: only ls, cat, du, stat, version and help.
+check_gsutil() {
+  # $@ = arguments after "gsutil". The subcommand is the first word that is not a top-level
+  # flag or a flag value: -m -q -D -d take no value, -h -i -o -u take one. Any other flag
+  # before the subcommand is blocked.
+  local msg="gsutil $* (only gsutil ls/cat/du/stat are allowed on the VPS)"
+  local a skip=0
+  for a in "$@"; do
+    if (( skip )); then skip=0; continue; fi
+    case $a in
+      -m|-q|-D|-d) ;;
+      -h|-i|-o|-u) skip=1 ;;
+      -*) block "$msg" ;;
+      ls|cat|du|stat|version|help) return 0 ;;
+      *) block "$msg" ;;
+    esac
+  done
+  block "$msg"
+}
+
+# ---- bq: only ls, show, head, version and help.
+bq_write_word='query|mk|mkdef|rm|load|extract|cp|copy|update|insert|cancel|shell|init|truncate|partition|wait|undelete|set-iam-policy|get-iam-policy|add-iam-policy-binding|remove-iam-policy-binding'
+
+check_bq() {
+  # $@ = arguments after "bq". Global flags are fine before the subcommand. A bare --flag
+  # may take the next word as its value, so that word is never the subcommand, but it must
+  # not name a write command either ("bq --sync rm ls" runs rm: boolean flags take no value).
+  local msg="bq $* (only bq ls/show/head are allowed on the VPS)"
+  local a after_flag=0
+  for a in "$@"; do
+    case $a in
+      -fl*|--fl*) block "$msg" ;;  # --flagfile hides the real arguments
+      -*=*) after_flag=0 ;;
+      -*) after_flag=1 ;;
+      *)
+        if (( ! after_flag )); then
+          case $a in ls|show|head|version|help) return 0 ;; esac
+          block "$msg"
+        fi
+        [[ $a =~ ^($bq_write_word)$ ]] && block "$msg"
+        after_flag=0 ;;
+    esac
+  done
+  block "$msg"
+}
+
 while IFS= read -r seg; do
   # shellcheck disable=SC2206
   read -r -a w <<<"$seg"
@@ -179,26 +484,24 @@ while IFS= read -r seg; do
   sub="${args[*]:-}"
 
   case $c in
-    kubectl|terraform|tofu|gsutil|bq|argocd|aws|az|doctl|vault)
+    kubectl|terraform|tofu|argocd|aws|az|doctl|vault)
       block "$c commands are not allowed on the VPS" ;;
     gcloud)
       check_gcloud "${args[@]}" ;;
+    gsutil)
+      check_gsutil "${args[@]}" ;;
+    bq)
+      check_bq "${args[@]}" ;;
     helm)
       for a in "${args[@]}"; do
         case $a in install|upgrade|uninstall|delete|rollback|push|registry) block "helm $a (only template/lint and other read-only helm commands)" ;; esac
       done ;;
     gh)
-      [[ $sub =~ ^pr\ +(merge|ready)(\ |$) ]] && block "gh pr ${BASH_REMATCH[1]}"
-      [[ $sub =~ ^repo\ +(delete|edit|archive|rename)(\ |$) ]] && block "gh repo ${BASH_REMATCH[1]}"
-      [[ $sub =~ ^(release|secret|variable|ruleset)(\ |$) ]] && block "gh ${BASH_REMATCH[1]}"
-      [[ $sub =~ ^workflow\ +(run|enable|disable)(\ |$) ]] && block "gh workflow ${BASH_REMATCH[1]}"
-      if [[ $sub =~ ^api(\ |$) ]]; then
-        shopt -s nocasematch
-        [[ " $sub " =~ \ (-X\ *|--method[=\ ]+)(DELETE|PUT|PATCH)\  ]] && block "gh api ${BASH_REMATCH[2]}"
-        shopt -u nocasematch
-      fi
-      if [[ $sub =~ ^pr\ +create(\ |$) ]]; then
-        [[ " $sub " =~ \ (--draft(=true)?|-d)\  ]] || block "gh pr create without --draft"
+      # One pass over the whole command line (see gh_scan); this segment is the fallback.
+      if (( ! gh_scanned )); then
+        gh_scanned=1
+        gh_scan
+        (( gh_found )) || check_gh "${args[@]}"
       fi ;;
     git)
       gitdir=""
