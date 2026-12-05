@@ -12,3 +12,41 @@
     scope: user
     enabled: true
     state: started
+
+# General-purpose workspace for dispatched agent workers. Agents started in an
+# automation folder (e.g. ~/automations/eod-report) inherit its locked-down
+# settings; ~/repos is a neutral place to start. Clones live here and are excluded
+# from the backup (roles/backup/files/restic-excludes).
+- name: Agent workspace directory
+  ansible.builtin.file:
+    path: "{{ vps_home }}/repos"
+    state: directory
+    mode: "0755"
+
+- name: Agent workspace instructions
+  ansible.builtin.copy:
+    src: repos-CLAUDE.md
+    dest: "{{ vps_home }}/repos/CLAUDE.md"
+    mode: "0644"
+
+# The Orca CLI talks to the user-level server through the runtime dir socket.
+# `orca repo add` has no display-name option: the name is the folder name (repos).
+- name: Orca repos registered
+  ansible.builtin.command: "{{ vps_home }}/.local/bin/orca repo list --json"
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts.user_uid }}"
+    PATH: "{{ vps_home }}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+  register: orca_repos
+  # The server may have just started and not be answering yet.
+  retries: 10
+  delay: 3
+  until: orca_repos.rc == 0
+  changed_when: false
+  check_mode: false
+
+- name: Register the agent workspace in Orca as a folder
+  ansible.builtin.command: "{{ vps_home }}/.local/bin/orca repo add --path {{ vps_home }}/repos --kind folder --json"
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts.user_uid }}"
+    PATH: "{{ vps_home }}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+  when: (vps_home ~ '/repos') not in ((orca_repos.stdout | from_json).result.repos | map(attribute='path') | list)
