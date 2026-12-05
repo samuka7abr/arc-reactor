@@ -25,7 +25,13 @@ if [[ $tool == mcp__* ]]; then
     *linear*)
       case $name in
         get_*|list_*|search_*|extract_images|save_comment) exit 0 ;;
-        *) block "$tool (Linear writes other than save_comment)" ;;
+        # Status change only: an existing issue (id) and its new state, no other field.
+        save_issue)
+          printf '%s' "$input" | jq -e '.tool_input // {} | has("id") and has("state") and ((keys - ["id","state"]) == [])
+              and (.id | type == "string" and length > 0) and (.state | type == "string" and length > 0)' >/dev/null 2>&1 \
+            && exit 0
+          block "$tool (Linear writes other than save_comment and status changes; pass only id and state)" ;;
+        *) block "$tool (Linear writes other than save_comment and status changes)" ;;
       esac ;;
     *slack*)
       case $name in
