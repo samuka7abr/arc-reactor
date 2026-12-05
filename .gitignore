@@ -1,0 +1,8 @@
+config.env
+*.env
+!*.env.example
+*.token
+*.key
+*.pem
+id_*
+__pycache__/
