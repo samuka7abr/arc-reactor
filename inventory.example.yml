@@ -1,0 +1,6 @@
+# Copy to inventory.yml (ignored by git) and fill in the tailnet IP.
+all:
+  hosts:
+    orca-vps:
+      ansible_host: 100.x.y.z
+      ansible_user: samuka7abr

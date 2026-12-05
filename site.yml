@@ -1,0 +1,12 @@
+# Usage:
+#   ansible-playbook site.yml --check --diff   # show what would change, touch nothing
+#   ansible-playbook site.yml                  # apply
+#   ansible-playbook site.yml --tags tg_agents # one role only
+- name: Orca VPS
+  hosts: orca-vps
+  roles:
+    - { role: ssh_hardening, tags: [ssh_hardening] }
+    - { role: claude_guard, tags: [claude_guard] }
+    - { role: orca, tags: [orca] }
+    - { role: backup, tags: [backup] }
+    - { role: tg_agents, tags: [tg_agents] }

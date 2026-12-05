@@ -1,0 +1,8 @@
+# Copy to host_vars/orca-vps.yml (ignored by git) and fill in.
+
+# Tailscale IPv4 of the VPS. Orca binds only to this address.
+tailnet_ip: 100.x.y.z
+
+# Hetzner Storage Box used by restic (the SSH key itself is not managed here).
+storagebox_host: uXXXXXX.your-storagebox.de
+storagebox_user: uXXXXXX

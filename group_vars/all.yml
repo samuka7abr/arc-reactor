@@ -1,0 +1,4 @@
+# Non-secret defaults. Machine-specific values live in host_vars/<host>.yml (ignored by git).
+vps_user: samuka7abr
+vps_home: "/home/{{ vps_user }}"
+restic_repository: sftp:storagebox:restic/orca-vps

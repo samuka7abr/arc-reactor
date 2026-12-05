@@ -1,4 +1,7 @@
-config.env
+# Machine-specific values and secrets never go to git.
+inventory.yml
+host_vars/*.yml
+!host_vars/*.example.yml
 *.env
 !*.env.example
 *.token
