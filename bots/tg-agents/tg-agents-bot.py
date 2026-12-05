@@ -16,7 +16,6 @@ import re
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -467,11 +466,16 @@ def transcribe_voice(m):
         raise RuntimeError("getFile failed")
     url = f"https://api.telegram.org/file/bot{TOKEN}/{info['result']['file_path']}"
     tg("sendChatAction", chat_id=OWNER, action="typing")
-    with tempfile.TemporaryDirectory() as d:
-        path = os.path.join(d, "audio" + os.path.splitext(info["result"]["file_path"])[1])
-        with urllib.request.urlopen(url, timeout=60) as r, open(path, "wb") as out:
-            out.write(r.read())
-        p = subprocess.run([TRANSCRIBE, path], capture_output=True, text=True, timeout=900)
+    # Keep the last day of audio under ~/.cache (outside the backup) to debug transcriptions.
+    keep = os.path.expanduser("~/.cache/tg-agents/audio")
+    os.makedirs(keep, mode=0o700, exist_ok=True)
+    for old in os.listdir(keep):
+        if time.time() - os.path.getmtime(os.path.join(keep, old)) > 86400:
+            os.remove(os.path.join(keep, old))
+    path = os.path.join(keep, time.strftime("%Y%m%d-%H%M%S") + os.path.splitext(info["result"]["file_path"])[1])
+    with urllib.request.urlopen(url, timeout=60) as r, open(path, "wb") as out:
+        out.write(r.read())
+    p = subprocess.run([TRANSCRIBE, path], capture_output=True, text=True, timeout=900)
     if p.returncode != 0:
         raise RuntimeError(p.stderr.strip()[-300:])
     return p.stdout.strip()
