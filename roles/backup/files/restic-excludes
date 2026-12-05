@@ -6,6 +6,7 @@
 /home/*/.local/share/orca/squashfs-root
 /home/*/.local/share/orca/Orca.AppImage
 /home/*/.local/share/claude/versions
+/home/*/.local/share/vault-index/venv
 /home/*/repos
 /home/*/**/target
 /home/*/**/node_modules
