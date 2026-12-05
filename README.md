@@ -1,33 +1,55 @@
 # arc-reactor
 
-Configuração da VPS sempre ligada que roda agentes de IA pelo Orca, e os bots que conversam com ela.
+Configuração da VPS sempre ligada que roda agentes de IA pelo Orca, e os bots que conversam com ela, em Ansible.
 
 A máquina é uma Netcup VPS (Debian 13) acessível só pela tailnet do Tailscale. Nada aqui expõe porta pública além do SSH por chave.
 
-## O que tem aqui
+## Uso
 
-| Caminho | Onde fica na VPS | O que faz |
-| --- | --- | --- |
-| `vps/ssh/00-hardening.conf` | `/etc/ssh/sshd_config.d/` | SSH só por chave; root sem senha. |
-| `vps/claude/managed-settings.json` | `/etc/claude-code/` | Liga o `claude-guard` como hook `PreToolUse` para toda conta do Claude Code na máquina, inclusive em modo bypass. |
-| `vps/claude/claude-guard` | `/usr/local/bin/` | Bloqueia o que agentes não devem fazer sozinhos: push em main ou com force, `gh pr merge`, PR que não é draft, escrita no Slack, kubectl/terraform/nuvens, `rm -rf` da home. |
-| `vps/orca/orca.service.tmpl` | `~/.config/systemd/user/orca.service` | `orca serve` headless, preso ao IP da tailnet. |
-| `vps/backup/` | `/usr/local/sbin/`, `/etc/systemd/system/`, `/etc/`, `/root/.ssh/config` | Backup diário com restic para um Hetzner Storage Box às 03:00 (horário de São Paulo). Guarda 7 diários, 4 semanais e 6 mensais. |
-| `bots/tg-agents/` | `~/.local/bin/tg-agents-bot`, `~/.config/systemd/user/` | Bot do Telegram que acompanha os agentes do Orca. Mantém um painel fixado, editado no lugar, e só toca quando um agente precisa de você ou termina uma execução longa. Responder ao aviso manda o texto para o agente; os botões escolhem a opção de uma pergunta aberta; `/pausa 60` silencia por uma hora. |
+```sh
+cp inventory.example.yml inventory.yml                       # IP da tailnet
+cp host_vars/orca-vps.example.yml host_vars/orca-vps.yml     # valores da máquina
+
+ansible-playbook site.yml --check --diff    # mostra o que mudaria, não mexe em nada
+ansible-playbook site.yml                   # aplica
+ansible-playbook site.yml --tags tg_agents  # só uma role
+```
+
+O Ansible entra como o usuário da VPS e usa `sudo` só para arquivos de sistema. Rodar de novo não muda nada se a máquina já estiver certa.
+
+## Roles
+
+| Role | O que faz |
+| --- | --- |
+| `ssh_hardening` | SSH só por chave; root sem senha. Valida o arquivo com `sshd -t` antes de trocar. |
+| `claude_guard` | Instala o `claude-guard` como hook `PreToolUse` gerenciado, valendo para toda conta do Claude Code na máquina, inclusive em modo bypass. Bloqueia o que agentes não devem fazer sozinhos: push em main ou com force, `gh pr merge`, PR que não é draft, escrita no Slack, kubectl/terraform/nuvens, `rm -rf` da home. |
+| `orca` | `orca serve` headless como serviço do usuário, preso ao IP da tailnet. |
+| `backup` | Backup diário com restic para um Hetzner Storage Box às 03:00 (horário de São Paulo). Guarda 7 diários, 4 semanais e 6 mensais. |
+| `tg_agents` | Instala o bot de `bots/tg-agents/`. |
+
+## Bots
+
+| Bot | O que faz |
+| --- | --- |
+| `bots/tg-agents/` | Bot do Telegram que acompanha os agentes do Orca. Mantém um painel fixado, editado no lugar, e só toca quando um agente precisa de você ou termina uma execução longa. Responder ao aviso manda o texto para o agente; os botões escolhem a opção de uma pergunta aberta; `/pausa 60` silencia por uma hora. |
 
 ## Segredos
 
-Nenhum segredo fica no repositório. Cada arquivo `*.example` mostra o formato do arquivo real e onde ele fica na VPS:
+Nenhum segredo nem valor da máquina fica no repositório. `inventory.yml` e `host_vars/*.yml` são ignorados pelo git; os `*.example*` mostram o formato.
 
-- `config.env.example`: valores da máquina (IP da tailnet, Storage Box) usados para gerar os `*.tmpl`.
-- `bots/tg-agents/bots.env.example`: tokens dos bots e o ID do dono no Telegram.
-- `vps/backup/restic.env.example`: repositório e arquivo de senha do restic.
+Estes ficam só na VPS e o playbook para se algum estiver faltando:
 
-## Gerar um `*.tmpl`
+| Arquivo na VPS | Modo | Conteúdo |
+| --- | --- | --- |
+| `/root/.config/restic/password` | 0600 | Senha do repositório restic. Guarde uma cópia num gerenciador de senhas: sem ela o backup não abre. |
+| `/root/.ssh/storagebox_ed25519` | 0600 | Chave SSH autorizada no Storage Box. |
+| `~/.config/telegram/bots.env` | 0600 | Tokens dos bots e ID do dono; formato em `bots/tg-agents/bots.env.example`. |
 
-```sh
-cp config.env.example config.env   # preencha
-set -a; . ./config.env; set +a
-envsubst '${TAILNET_IP}' < vps/orca/orca.service.tmpl > orca.service
-envsubst '${STORAGEBOX_HOST} ${STORAGEBOX_USER}' < vps/backup/storagebox.ssh_config.tmpl > storagebox.ssh_config
-```
+## Ainda manual
+
+Estas partes da máquina ainda não estão no playbook:
+
+- Tailscale (instalação e login).
+- Orca: instalar em `~/.local/bin/orca`, parear o notebook e o celular, contas do Claude.
+- Syncthing do vault do Obsidian.
+- Docker, Rust, `gh` e demais ferramentas.
