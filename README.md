@@ -13,7 +13,7 @@ A máquina é uma Netcup VPS (Debian 13) acessível só pela tailnet do Tailscal
 | `vps/claude/claude-guard` | `/usr/local/bin/` | Bloqueia o que agentes não devem fazer sozinhos: push em main ou com force, `gh pr merge`, PR que não é draft, escrita no Slack, kubectl/terraform/nuvens, `rm -rf` da home. |
 | `vps/orca/orca.service.tmpl` | `~/.config/systemd/user/orca.service` | `orca serve` headless, preso ao IP da tailnet. |
 | `vps/backup/` | `/usr/local/sbin/`, `/etc/systemd/system/`, `/etc/`, `/root/.ssh/config` | Backup diário com restic para um Hetzner Storage Box às 03:00 (horário de São Paulo). Guarda 7 diários, 4 semanais e 6 mensais. |
-| `bots/tg-agents/` | `~/.local/bin/tg-agents-bot`, `~/.config/systemd/user/` | Bot do Telegram que avisa quando um agente do Orca começa, para esperando você ou termina. Responder ao aviso manda o texto para o agente; os botões escolhem a opção de uma pergunta aberta. |
+| `bots/tg-agents/` | `~/.local/bin/tg-agents-bot`, `~/.config/systemd/user/` | Bot do Telegram que acompanha os agentes do Orca. Mantém um painel fixado, editado no lugar, e só toca quando um agente precisa de você ou termina uma execução longa. Responder ao aviso manda o texto para o agente; os botões escolhem a opção de uma pergunta aberta; `/pausa 60` silencia por uma hora. |
 
 ## Segredos
 
