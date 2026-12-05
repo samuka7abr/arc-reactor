@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly restic backup to Hetzner Storage Box
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/backup-restic
+Nice=10
+IOSchedulingClass=idle

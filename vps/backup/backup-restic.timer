@@ -1,0 +1,8 @@
+[Unit]
+Description=Run restic backup daily at 03:00 Sao Paulo
+[Timer]
+OnCalendar=*-*-* 03:00:00 America/Sao_Paulo
+Persistent=true
+RandomizedDelaySec=10m
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,14 @@
+/home/*/.cache
+/home/*/.cargo/registry
+/home/*/.cargo/git
+/home/*/.rustup
+/home/*/.npm
+/home/*/.local/share/orca/squashfs-root
+/home/*/.local/share/orca/Orca.AppImage
+/home/*/.local/share/claude/versions
+/home/*/repos
+/home/*/**/target
+/home/*/**/node_modules
+/home/*/.local/share/Trash
+/root/.cache
+/var/cache/restic
