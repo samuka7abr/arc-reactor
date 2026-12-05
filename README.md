@@ -25,13 +25,14 @@ O Ansible entra como o usuário da VPS e usa `sudo` só para arquivos de sistema
 | `claude_guard` | Instala o `claude-guard` como hook `PreToolUse` gerenciado, valendo para toda conta do Claude Code na máquina, inclusive em modo bypass. Bloqueia o que agentes não devem fazer sozinhos: push em main ou com force, `gh pr merge`, PR que não é draft, escrita no Slack, kubectl/terraform/nuvens, `rm -rf` da home. |
 | `orca` | `orca serve` headless como serviço do usuário, preso ao IP da tailnet. |
 | `backup` | Backup diário com restic para um Hetzner Storage Box às 03:00 (horário de São Paulo). Guarda 7 diários, 4 semanais e 6 mensais. |
-| `tg_agents` | Instala o bot de `bots/tg-agents/`. |
+| `whisper` | Transcrição de áudio local: whisper.cpp compilado para a CPU da VPS, modelo `large-v3-turbo` (q5_0) e o comando `transcribe <arquivo>`. O áudio não sai da máquina. |
+| `tg_agents` | Instala o bot de `bots/tg-agents/`. Depende do `whisper` para áudio. |
 
 ## Bots
 
 | Bot | O que faz |
 | --- | --- |
-| `bots/tg-agents/` | Bot do Telegram que acompanha os agentes do Orca. Mantém um painel fixado, editado no lugar, e só toca quando um agente precisa de você ou termina uma execução longa. Responder ao aviso manda o texto para o agente; os botões escolhem a opção de uma pergunta aberta; `/pausa 60` silencia por uma hora. |
+| `bots/tg-agents/` | Bot do Telegram que acompanha os agentes do Orca. Mantém um painel fixado, editado no lugar, e só toca quando um agente precisa de você ou termina uma execução longa. Responder ao aviso com texto ou áudio manda a mensagem para o agente (áudio é transcrito na VPS); se só um agente está esperando, nem precisa de reply; os botões escolhem a opção de uma pergunta aberta; `/pausa 60` silencia por uma hora. |
 
 ## Segredos
 
