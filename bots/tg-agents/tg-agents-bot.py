@@ -26,6 +26,7 @@ TOKEN = os.environ["SAMUEL_AGENTS_BOT"].strip().strip("\"'")
 OWNER = int(os.environ["TELEGRAM_OWNER_ID"])
 ORCA = os.environ.get("ORCA_BIN", os.path.expanduser("~/.local/bin/orca"))
 POLL_SECONDS = float(os.environ.get("TG_AGENTS_POLL", "4"))
+WAITING_SETTLE_SECONDS = float(os.environ.get("TG_AGENTS_WAIT_SETTLE", "10"))
 DONE_MIN_SECONDS = float(os.environ.get("TG_AGENTS_DONE_MIN", "300"))
 BOARD_MIN_INTERVAL = float(os.environ.get("TG_AGENTS_BOARD_EVERY", "8"))
 BOARD_HIDE_DONE_AFTER = float(os.environ.get("TG_AGENTS_HIDE_DONE", str(2 * 3600)))
@@ -264,6 +265,8 @@ class Watcher:
         self.run_start = {}    # session -> when its current run started (done/new -> working)
         self.agents = {}       # session -> last agent record
         self.menu_sig = {}     # session -> signature of last notified menu/screen
+        self.quiet_until = {}  # session -> no waiting pings until (we are typing into it)
+        self.engaged = set()   # sessions you just answered: always report their next stop
         self.first = True
         self.board_text = None
         self.board_at = 0.0
@@ -290,15 +293,18 @@ class Watcher:
             elif st == "done" and prev != "done":
                 self.menu_sig.pop(sid, None)
                 started = self.run_start.pop(sid, None)
-                if started and now - started >= DONE_MIN_SECONDS:
+                engaged = sid in self.engaged
+                self.engaged.discard(sid)
+                if engaged or (started and now - started >= DONE_MIN_SECONDS):
                     msg = clip(a.get("lastAssistantMessage") or "(sem mensagem final)", 700)
-                    remember(send(header(a, "✅") + f" <i>({minutes(now - started)})</i>\n\n" + esc(msg)
+                    took = f" <i>({minutes(now - started)})</i>" if started and now - started >= 60 else ""
+                    remember(send(header(a, "✅") + took + "\n\n" + esc(msg)
                                   + "\n\n<i>Responda para continuar.</i>"), a)
             elif st == "working":
                 self.menu_sig.pop(sid, None)
         for sid in list(self.states):
             if sid not in seen:
-                for d in (self.states, self.since, self.run_start, self.agents, self.menu_sig):
+                for d in (self.states, self.since, self.run_start, self.agents, self.menu_sig, self.quiet_until):
                     d.pop(sid, None)
         self.first = False
         self.update_board(now)
@@ -358,12 +364,22 @@ class Watcher:
 
     def notify_waiting(self, a, prev):
         sid = a["orcaSessionId"]
+        if time.time() < self.quiet_until.get(sid, 0):
+            return
         menu, scr = None, ""
         if a.get("kind") == "terminal":
             t = terminal_for(a.get("paneKey"))
             if t:
                 scr = screen(t["handle"])
                 menu = parse_menu(scr)
+        if not menu:
+            # Orca can flash "waiting" between a tool result and the next step.
+            # Without an open question, ping only if the agent is visibly idle
+            # and has stayed waiting for a couple of polls.
+            if "esc to interrupt" in scr:
+                return
+            if time.time() - self.since.get(sid, time.time()) < WAITING_SETTLE_SECONDS:
+                return
         sig = repr(menu) if menu else (a.get("lastAssistantMessage") or tail_screen(scr, 6))
         if self.menu_sig.get(sid) == sig and prev in ("waiting", "blocked"):
             return
@@ -386,6 +402,12 @@ class Watcher:
             msg = a.get("lastAssistantMessage")
             body = esc(clip(msg, 600)) if msg else "<pre>" + esc(tail_screen(scr, 8)[-800:]) + "</pre>"
             remember(send(header(a, "⏸️") + "\n" + body + "\n<i>Responda para mandar ao agente.</i>"), a)
+
+    def answered(self, sid):
+        """You just sent this agent something: let the typing settle, then report its next stop."""
+        self.menu_sig.pop(sid, None)
+        self.quiet_until[sid] = time.time() + 10
+        self.engaged.add(sid)
 
     def run(self):
         while True:
@@ -487,7 +509,7 @@ def handle_update(u, watcher):
             m = cq.get("message", {})
             tg("editMessageReplyMarkup", chat_id=OWNER, message_id=m.get("message_id"),
                reply_markup={"inline_keyboard": [[{"text": f"✓ {label}"[:60], "callback_data": "noop"}]]})
-            watcher.menu_sig.pop(a["orcaSessionId"], None)
+            watcher.answered(a["orcaSessionId"])
         except Exception as e:
             log("callback error", repr(e))
             tg("answerCallbackQuery", callback_query_id=cq["id"], text="Erro, veja o log")
@@ -548,7 +570,7 @@ def handle_update(u, watcher):
         row = (a["orcaSessionId"], a.get("kind"), a.get("paneKey") or "")
     try:
         res = deliver_text(*row, text)
-        watcher.menu_sig.pop(row[0], None)
+        watcher.answered(row[0])
     except OrcaError as e:
         log("deliver error", repr(e))
         res = f"o Orca recusou ({e.code})"
