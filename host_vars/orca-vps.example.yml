@@ -6,3 +6,8 @@ tailnet_ip: 100.x.y.z
 # Hetzner Storage Box used by restic (the SSH key itself is not managed here).
 storagebox_host: uXXXXXX.your-storagebox.de
 storagebox_user: uXXXXXX
+
+# Orca Claude account ids the account watcher rotates between (`orca account list --agent claude`).
+account_watch_accounts:
+  - 00000000-0000-0000-0000-000000000000
+  - 11111111-1111-1111-1111-111111111111

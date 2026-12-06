@@ -1,0 +1,31 @@
+# Watches the Claude accounts in `account_watch_accounts` (host_vars) and keeps Orca's chat
+# agents running across usage limits; see bots/account-watch/account-watch.py.
+# Uses the Telegram secrets of the tg_agents role (~/.config/telegram/bots.env).
+- name: Rotated accounts are set
+  ansible.builtin.assert:
+    that:
+      - account_watch_accounts is defined
+      - account_watch_accounts | length >= 2
+    fail_msg: "Set account_watch_accounts (two or more Orca Claude account ids) in host_vars/orca-vps.yml."
+    quiet: true
+
+- name: Watcher program
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/bots/account-watch/account-watch.py"
+    dest: "{{ vps_home }}/.local/bin/account-watch"
+    mode: "0755"
+  notify: Restart account-watch
+
+- name: Watcher unit
+  ansible.builtin.template:
+    src: account-watch.service.j2
+    dest: "{{ vps_home }}/.config/systemd/user/account-watch.service"
+    mode: "0644"
+  notify: Restart account-watch
+
+- name: Watcher enabled and running
+  ansible.builtin.systemd_service:
+    name: account-watch
+    scope: user
+    enabled: true
+    state: started

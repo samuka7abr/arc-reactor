@@ -1,0 +1,16 @@
+[Unit]
+Description=Keeps Orca's Claude agents running across account usage limits
+After=orca.service network-online.target
+Wants=orca.service
+
+[Service]
+EnvironmentFile=%h/.config/telegram/bots.env
+Environment=ACCOUNT_WATCH_ACCOUNTS={{ account_watch_accounts | join(',') }}
+Environment=TZ=America/Sao_Paulo
+ExecStart=/usr/bin/python3 -u %h/.local/bin/account-watch
+Restart=always
+RestartSec=30
+Nice=5
+
+[Install]
+WantedBy=default.target
