@@ -28,6 +28,7 @@ O Ansible entra como o usuário da VPS e usa `sudo` só para arquivos de sistema
 | `backup` | Backup diário com restic para um Hetzner Storage Box às 03:00 (horário de São Paulo). Guarda 7 diários, 4 semanais e 6 mensais. |
 | `whisper` | Transcrição de áudio local: whisper.cpp compilado para a CPU da VPS, modelo `large-v3-turbo` (q5_0) e o comando `transcribe <arquivo>`. O áudio não sai da máquina. |
 | `tg_agents` | Instala o bot de `bots/tg-agents/`. Depende do `whisper` para áudio. |
+| `account_watch` | Instala o vigia de contas de `bots/account-watch/` como serviço do usuário. As contas da rotação ficam em `account_watch_accounts` no `host_vars`. Usa os segredos do Telegram do `tg_agents`. |
 | `vault_index` | Busca semântica no vault do Obsidian: servidor de embeddings local (llama.cpp compilado para a CPU da VPS, modelo `bge-m3` q8_0, só em `127.0.0.1`) e o indexador com servidor MCP de `bots/vault-index/`, preso ao IP da tailnet. `--tags vault_embed` aplica só o servidor de embeddings. |
 
 ## Bots
@@ -35,6 +36,7 @@ O Ansible entra como o usuário da VPS e usa `sudo` só para arquivos de sistema
 | Bot | O que faz |
 | --- | --- |
 | `bots/tg-agents/` | Bot do Telegram que acompanha os agentes do Orca. Mantém um painel fixado, editado no lugar, e só toca quando um agente precisa de você, termina uma execução longa, para com problema (a última mensagem diz que foi negado ou que não conseguiu, mesmo numa execução curta) ou termina uma execução curta perguntando algo ou deixando coisa pra você. Cada aviso é um resumo curto em português num formato fixo (decisão, esperando você, travou, terminou com pendência pra você ou só acompanhamento), escrito pelo Claude Sonnet via `claude -p` sem ferramentas, na conta do perfil do Claude que o Orca usa; se o resumo falhar o aviso sai com o texto bruto. Responder ao aviso com texto ou áudio manda a mensagem para o agente (áudio é transcrito na VPS); se o Orca já fechou o terminal do agente (só Claude), a resposta o retoma num terminal novo; se só um agente está esperando, nem precisa de reply; os botões escolhem a opção de uma pergunta aberta; `/pausa 60` silencia por uma hora. |
+| `bots/account-watch/` | Vigia das contas do Claude. A cada minuto lê o uso de cada conta da rotação (o mesmo endpoint da barra de status do Orca). Quando a conta que o Orca usa chega ao limite, seleciona a conta da rotação com mais folga (`orca account select`); o Orca passa o próximo turno de cada chat para ela, sem perder a conversa. Os chats que pararam com erro depois disso recebem uma mensagem para continuar de onde pararam. Se todas estão no limite, avisa uma vez no Telegram e espera a primeira voltar. Só cuida de chats; não mexe numa conta fora da lista nem decide nada sobre as tarefas. `account-watch --once --dry-run` mostra o que faria. |
 
 ## Busca no vault
 
