@@ -1,0 +1,15 @@
+- name: Install Ansible and Git for local playbook runs
+  become: true
+  ansible.builtin.apt:
+    name:
+      - ansible
+      - git
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Clone arc-reactor into the deployment user's home if missing
+  ansible.builtin.git:
+    repo: https://github.com/samuka7abr/arc-reactor.git
+    dest: "{{ ansible_facts.user_dir }}/arc-reactor"
+    update: false

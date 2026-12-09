@@ -1,0 +1,4 @@
+all:
+  hosts:
+    orca-vps:
+      ansible_connection: local

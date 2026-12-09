@@ -5,6 +5,7 @@
 - name: Orca VPS
   hosts: orca-vps
   roles:
+    - { role: arc_reactor_self, tags: [arc_reactor_self] }
     - { role: ssh_hardening, tags: [ssh_hardening] }
     - { role: claude_guard, tags: [claude_guard] }
     - { role: gcloud, tags: [gcloud] }
