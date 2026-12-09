@@ -304,7 +304,7 @@ STUCK_RES = [re.compile(p, re.I) for p in (
     r"permission.{0,40}denied|denied.{0,40}permission",  # also "permission denied"
     r"(?:been|was|were) denied|denied (?:my|the|by)",
     r"don.?t ask|dontask",                               # permission mode that denies tool calls
-    r"blocked by",                                       # claude-guard hook says "blocked"
+    r"blocked by",                                       # a hook or tool says "blocked"
     r"\bI (?:couldn.?t|could not)\b",
     r"\bI (?:can.?t|cannot) proceed\b",
     r"\bunable to\b",
