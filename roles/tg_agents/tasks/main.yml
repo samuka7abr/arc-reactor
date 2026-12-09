@@ -20,6 +20,37 @@
     mode: "0755"
   notify: Restart tg-agents-bot
 
+# guard runs as root, including when its systemd timer fires, so the notifier gets the
+# owner's bots.env path explicitly through a wrapper instead of its own home.
+- name: Guard notifier directory
+  become: true
+  ansible.builtin.file:
+    path: /usr/local/lib/claude-guard
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Guard Telegram notifier program
+  become: true
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/bots/tg-agents/claude-guard-notify"
+    dest: /usr/local/lib/claude-guard/notify.py
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Guard Telegram notifier wrapper
+  become: true
+  ansible.builtin.copy:
+    content: |
+      #!/bin/sh
+      exec /usr/local/lib/claude-guard/notify.py --env-file {{ (vps_home + '/.config/telegram/bots.env') | quote }} "$@"
+    dest: /usr/local/bin/claude-guard-notify
+    owner: root
+    group: root
+    mode: "0755"
+
 - name: Bot unit
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/bots/tg-agents/tg-agents-bot.service"

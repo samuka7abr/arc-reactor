@@ -14,6 +14,7 @@
   one (Claude only) and the reply becomes its next message. A button press
   picks that option in the open question, or sends the option's text.
 - /pausa <min> makes every ping silent for a while.
+- /guard controls and reports the Claude guard.
 - Only accepts messages from TELEGRAM_OWNER_ID in a private chat.
 """
 import collections
@@ -974,6 +975,33 @@ class Watcher:
 
 # ---------- inbound ----------
 
+def run_guard(args):
+    if args == ["on"]:
+        command = ["on", "--reason", "manual"]
+    elif args == ["status"]:
+        command = ["status"]
+    elif args[:1] == ["off"] and len(args) <= 2:
+        duration = args[1] if len(args) == 2 else "30m"
+        if not re.fullmatch(r"[0-9]+[mh]", duration):
+            return "Use uma duração como 30m ou 2h."
+        command = ["off", duration, "--source", "telegram"]
+    else:
+        return "Use /guard off [30m], /guard on ou /guard status."
+
+    try:
+        p = subprocess.run(["sudo", "-n", "/usr/local/bin/guard", *command],
+                           capture_output=True, text=True, errors="replace", timeout=20)
+    except subprocess.TimeoutExpired:
+        return "O guard demorou demais para responder."
+    except OSError as e:
+        return f"Falha ao executar o guard. {e}"
+
+    if p.returncode:
+        detail = p.stderr.strip() or p.stdout.strip() or f"código de saída {p.returncode}"
+        return f"Falha ao executar o guard. {detail}"
+    return p.stdout.strip() or p.stderr.strip() or "Comando executado."
+
+
 def deliver_text(session, kind, pane, text, watcher=None):
     if kind == "chat":
         orca("agent", "send", f"orca_session_id:{session}", "--text", text)
@@ -1312,14 +1340,19 @@ def handle_update(u, watcher):
              "• Cada aviso é um resumo curto do que o agente disse.\n"
              "• Responda um aviso com texto ou áudio para mandar ao agente; os botões escolhem opções.\n"
              "• /pausa 60 silencia por 60 min; /pausa 0 volta ao normal.\n"
+             "• /guard off 30m desliga o guard do Claude por 30 min. Sem duração, usa 30 min.\n"
+             "• /guard on religa o guard. /guard status mostra o estado atual.\n"
              "• /painel recria o painel.")
         return
     if text in ("/painel", "/agentes"):
         kv_set("board_id", "")
         watcher.update_board(time.time(), force=True)
         return
+    parts = text.split()
+    if parts and parts[0] == "/guard":
+        send(esc(clip(run_guard(parts[1:]), 600)), silent=True, reply_to=m["message_id"])
+        return
     if text.startswith("/pausa"):
-        parts = text.split()
         mins = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 60
         kv_set("pause_until", time.time() + mins * 60)
         watcher.update_board(time.time(), force=True)
