@@ -17,12 +17,26 @@ ansible-playbook site.yml --tags tg_agents  # só uma role
 
 O Ansible entra como o usuário da VPS e usa `sudo` só para arquivos de sistema. Rodar de novo não muda nada se a máquina já estiver certa.
 
+### Na própria VPS
+
+Antes de precisar do modo local, rode `ansible-playbook site.yml --tags arc_reactor_self` de uma máquina com `inventory.yml` configurado. A role instala o Ansible e prepara `~/arc-reactor` na VPS.
+
+Na VPS, crie `~/arc-reactor/host_vars/orca-vps.yml` com os valores reais da máquina. Use `host_vars/orca-vps.example.yml` como modelo. O Git ignora o arquivo de valores reais.
+
+```sh
+cd ~/arc-reactor
+ansible-playbook -i inventory.local.yml site.yml --tags tg_agents
+```
+
+O inventário local usa o usuário da sessão e roda o playbook na própria máquina, sem SSH.
+
 ## Roles
 
 | Role | O que faz |
 | --- | --- |
+| `arc_reactor_self` | Instala Ansible e Git via apt na VPS e clona este repositório em `~/arc-reactor`. Preserva o clone existente e deixa as atualizações a cargo do operador. |
 | `ssh_hardening` | SSH só por chave; root sem senha. Valida o arquivo com `sshd -t` antes de trocar. |
-| `claude_guard` | **Desligado por urgência** (`claude_guard_enabled: false` em `roles/claude_guard/defaults/main.yml`). Desligado, copia o que está instalado para `/etc/claude-code/guard-backup/` e remove o `/usr/local/bin/claude-guard` e o `/etc/claude-code/managed-settings.json`. Para religar: `ansible-playbook site.yml --tags claude_guard -e claude_guard_enabled=true` (ou volte a variável para `true`). O script continua em `roles/claude_guard/files/`. Ligado, instala o `claude-guard` como hook `PreToolUse` gerenciado, valendo para toda conta do Claude Code na máquina, inclusive em modo bypass: libera leitura e o ciclo de PR/issue no `gh`; bloqueia push em main ou com force, aprovação de PR, mudanças em repo/secret/variable/release/workflow/auth, escrita pelo `gh api` além de comentários, escrita no Slack, escrita no Linear além de comentário e mudança de status, `rm -rf` da home; `gcloud`, `gsutil` e `bq` só em leitura; kubectl, terraform e outras nuvens bloqueados. |
+| `claude_guard` | Ligado por padrão. Instala o hook `PreToolUse` gerenciado em todas as contas do Claude Code na VPS, inclusive em modo bypass. Libera leitura e o ciclo de PR/issue no `gh`. Bloqueia push em main ou com force, aprovação de PR, mudanças em repo/secret/variable/release/workflow/auth, escrita pelo `gh api` além de comentários, escrita no Slack, escrita no Linear além de comentário e mudança de status, e `rm -rf` da home. Restringe `gcloud`, `gsutil` e `bq` a leitura e bloqueia kubectl, terraform e outras nuvens. Para uma pausa de emergência, use `guard off` conforme o [runbook de emergência](EMERGENCIA.md). |
 | `gcloud` | Instala o Google Cloud CLI (`gcloud`) pelo repositório apt do Google. O login é manual, na conta pessoal de quem opera a máquina, e nunca entra no repositório: `gcloud auth login --no-launch-browser`. Também instala o `gcp-prom-query [--project P] <endpoint> [chave=valor ...]`, que consulta o Managed Prometheus (só GET: `query`, `query_range`, `series`, `labels`, `label/<nome>/values`, `metadata`) sem expor o token: o script pega o token do `gcloud` e o passa ao `curl` por stdin, então ele nunca aparece na linha de comando. |
 | `orca` | `orca serve` headless como serviço do usuário, preso ao IP da tailnet. Cria `~/repos` e o registra no Orca como workspace de pasta para os agentes despachados, com um `CLAUDE.md` que explica onde clonar e como abrir PRs. |
 | `backup` | Backup diário com restic para um Hetzner Storage Box às 03:00 (horário de São Paulo). Guarda 7 diários, 4 semanais e 6 mensais. |
