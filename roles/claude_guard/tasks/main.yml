@@ -1,12 +1,68 @@
-# The guard is retired: this role only removes what earlier runs installed.
-- name: No managed settings hooking the guard into every Claude Code account
-  become: true
-  ansible.builtin.file:
-    path: /etc/claude-code/managed-settings.json
-    state: absent
+# Turn back on: claude_guard_enabled: true (defaults/main.yml or host_vars), or
+#   ansible-playbook site.yml --tags claude_guard -e claude_guard_enabled=true
+- name: Guard on
+  when: claude_guard_enabled | bool
+  block:
+    - name: Guard script
+      become: true
+      ansible.builtin.copy:
+        src: claude-guard
+        dest: /usr/local/bin/claude-guard
+        owner: root
+        group: root
+        mode: "0755"
 
-- name: No guard script
-  become: true
-  ansible.builtin.file:
-    path: /usr/local/bin/claude-guard
-    state: absent
+    - name: Managed settings directory
+      become: true
+      ansible.builtin.file:
+        path: /etc/claude-code
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Managed settings wire the guard into every Claude Code account
+      become: true
+      ansible.builtin.copy:
+        src: managed-settings.json
+        dest: /etc/claude-code/managed-settings.json
+        owner: root
+        group: root
+        mode: "0644"
+
+# Off: copy what is on the machine to /etc/claude-code/guard-backup/ first, then remove it.
+- name: Guard off
+  when: not (claude_guard_enabled | bool)
+  block:
+    - name: Backup directory
+      become: true
+      ansible.builtin.file:
+        path: /etc/claude-code/guard-backup
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Back up the installed guard files
+      become: true
+      ansible.builtin.copy:
+        remote_src: true
+        src: "{{ item.src }}"
+        dest: "/etc/claude-code/guard-backup/{{ item.name }}"
+        mode: preserve
+      loop:
+        - { src: /etc/claude-code/managed-settings.json, name: managed-settings.json }
+        - { src: /usr/local/bin/claude-guard, name: claude-guard }
+      failed_when: false
+
+    - name: No managed settings hooking the guard into every Claude Code account
+      become: true
+      ansible.builtin.file:
+        path: /etc/claude-code/managed-settings.json
+        state: absent
+
+    - name: No guard script
+      become: true
+      ansible.builtin.file:
+        path: /usr/local/bin/claude-guard
+        state: absent
