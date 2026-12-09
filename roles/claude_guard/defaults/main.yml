@@ -1,3 +1,2 @@
-# Emergency switch. false: the guard is off and earlier installs are backed up then removed.
-# true: the guard is installed again from files/ (the script and settings are kept in the repo).
-claude_guard_enabled: false
+# Use `sudo guard off` for an emergency window. Set false to back up and uninstall the guard.
+claude_guard_enabled: true

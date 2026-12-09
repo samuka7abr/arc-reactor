@@ -13,6 +13,117 @@ input=$(cat)
 tool=$(printf '%s' "$input" | jq -r '.tool_name // ""' 2>/dev/null) || block "guard could not parse the hook input"
 cwd=$(printf '%s' "$input" | jq -r '.cwd // ""' 2>/dev/null)
 
+split_segments() {
+  # Drop quotes so `bash -c "git push"` is inspected, then split on shell separators.
+  local line=${1//\'/ } separators=${2:-'[;&|`(){}]'}
+  line=${line//\"/ }
+  printf '%s' "$line" | sed -E -e 's/\$\(/\n/g' -e "s/$separators/\\n/g"
+}
+
+check_guard_switch() {
+  # This scan catches accidental changes. It is not a sandbox for hostile shell code.
+  local message='o switch do guard é só do Samuel (Telegram /guard ou terminal dele)'
+  local protected='(/etc/claude-code(/[^[:blank:]<>]*)?|/usr/local/bin/(claude-guard[^[:blank:]<>]*|guard))'
+  local path_argument="(^|[[:blank:]=])$protected([[:blank:]<>]|$)"
+  local output_redirection=">[[:blank:]]*$protected([[:blank:]<>]|$)"
+  local target_option="(^|[[:blank:]])(-t[=[:blank:]]?|--target-directory[=[:blank:]])[[:blank:]]*$protected([[:blank:]]|$)"
+  local tags='(^|[[:blank:]])(--tags[=[:blank:]]|-t[=[:blank:]]?)[[:blank:]]*([^[:blank:],]+[[:blank:]]*,[[:blank:]]*)*claude_guard([[:blank:],]|$)'
+  local extra_vars='(^|[[:blank:]])(--extra-vars[=[:blank:]]|-e)'
+  local guard_var='(^|[[:blank:]{=]|-e)claude_guard_enabled([=[:blank:]:}]|$)'
+  local rearm='(^|[[:blank:]])claude-guard-rearm(\.[^[:blank:]]+)?([[:blank:]]|$)'
+  local guard_command='(^|[[:blank:]])([^[:blank:]]*/)?guard([[:blank:]]|$)'
+  local in_place='(^|[[:blank:]])(-[[:alpha:]]*i[^[:blank:]]*|--in-place(=[^[:blank:]]*)?)([[:blank:]]|$)'
+  local delete_action='(^|[[:blank:]])-delete([[:blank:]]|$)'
+  local download_output="(^|[[:blank:]])(-o|-O|--output[=[:blank:]]|--output-document[=[:blank:]])[[:blank:]]*$protected([[:blank:]]|$)"
+  local line seg c sub w=()
+  line=${cmd//\\$'\n'/ }
+  # Keep redirection operators together and preserve braces in Ansible extra-vars JSON.
+  line=${line//>\|/>}
+  line=${line//\&>/>}
+  line=${line//>\&/>}
+  while IFS= read -r seg; do
+    [[ $seg =~ $output_redirection ]] && block "$message"
+    read -r -a w <<<"$seg"
+    while (( ${#w[@]} )); do
+      case ${w[0]##*/} in
+        sudo)
+          w=("${w[@]:1}")
+          while [[ ${w[0]:-} == -* ]]; do
+            case ${w[0]} in
+              -e|--edit)
+                w=(sudoedit "${w[@]:1}")
+                break ;;
+              -u|-g|-h|-r|-t|-C|-R|-D|--user|--group|--host|--role|--type|--close-from|--chroot|--chdir)
+                w=("${w[@]:2}") ;;
+              *) w=("${w[@]:1}") ;;
+            esac
+          done ;;
+        command)
+          case ${w[1]:-} in
+            -v|-V) break ;;
+            *) w=("${w[@]:1}")
+               while [[ ${w[0]:-} == -* ]]; do w=("${w[@]:1}"); done ;;
+          esac ;;
+        env|exec|time|nohup|nice|ionice|if|elif|while|until|then|else|do|!|xargs|bash|sh|zsh|dash|source|.|'{')
+          w=("${w[@]:1}")
+          while [[ ${w[0]:-} == -* ]]; do w=("${w[@]:1}"); done ;;
+        timeout) w=("${w[@]:2}") ;;
+        *) if [[ ${w[0]} == [A-Za-z_]*=* ]]; then w=("${w[@]:1}"); else break; fi ;;
+      esac
+    done
+    (( ${#w[@]} )) || continue
+    c=${w[0]##*/}
+    sub="${w[*]:1}"
+    case $c in
+      guard) block "$message" ;;
+      systemctl) [[ $sub =~ $rearm ]] && block "$message" ;;
+      systemd-run) [[ $sub == *claude-guard* || $sub =~ $guard_command ]] && block "$message" ;;
+      ansible-playbook)
+        if [[ $sub =~ $tags || ( $sub =~ $extra_vars && $sub =~ $guard_var ) ]]; then
+          block "$message"
+        fi ;;
+      rm|unlink|mv|mkdir|rmdir|touch|truncate|tee|dd|chmod|chown|chgrp|chattr|setfacl|sudoedit|vi|vim|nano|ed)
+        [[ $sub =~ $path_argument ]] && block "$message" ;;
+      cp|install|ln|rsync|scp)
+        while [[ ${w[-1]} == -* ]]; do unset 'w[-1]'; done
+        [[ ${w[-1]} =~ ^$protected$ || $sub =~ $target_option ]] && block "$message" ;;
+      sed|perl)
+        [[ $sub =~ $in_place && $sub =~ $path_argument ]] && block "$message" ;;
+      find)
+        [[ $sub =~ $delete_action && $sub =~ $path_argument ]] && block "$message" ;;
+      curl|wget)
+        [[ $sub =~ $download_output ]] && block "$message" ;;
+    esac
+  done <<<"$(split_segments "$line" '[;&|`()]')"
+  return 0
+}
+
+state_file=/etc/claude-code/break-glass
+
+log_break_glass() (
+  set -o pipefail
+  local expires now command=$tool
+  flock -x 9 || exit 1
+  expires=$(sed -n 's/^expires=//p' "$state_file") || exit 1
+  now=$(date +%s)
+  [[ $expires =~ ^[0-9]{1,12}$ ]] && (( 10#$expires > now )) || exit 1
+  [[ $tool == Bash ]] && command=$cmd
+  umask 027
+  jq -cn --argjson ts "$now" --arg tool "$tool" --arg cwd "$cwd" --arg command "$command" \
+    '{ts: $ts, tool: $tool, cwd: $cwd, command: $command}' |
+    dd of=/var/log/claude-guard/break-glass.log oflag=append,nofollow,nonblock conv=notrunc status=none
+)
+
+if [[ $tool == Bash ]]; then
+  cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // ""' 2>/dev/null) || block "guard could not parse the Bash command"
+  check_guard_switch
+fi
+
+# Fall back to the normal guard if the state or audit log is unavailable.
+if [[ -r $state_file ]] && log_break_glass 2>/dev/null 9<"${state_file%/*}"; then
+  exit 0
+fi
+
 # ---------------------------------------------------------------- MCP tools
 if [[ $tool == mcp__* ]]; then
   rest=${tool#mcp__}
@@ -44,12 +155,7 @@ fi
 
 [[ $tool == Bash ]] || exit 0
 
-cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // ""' 2>/dev/null) || block "guard could not parse the Bash command"
-
-# Drop quotes so `bash -c "git push"` is inspected, then split on shell separators.
-norm=${cmd//\'/ }
-norm=${norm//\"/ }
-norm=$(printf '%s' "$norm" | sed -E 's/\$\(/\n/g; s/[;&|`(){}]/\n/g')
+norm=$(split_segments "$cmd")
 
 is_main() { [[ $1 =~ (^|[:/])(main|master)$ ]]; }
 

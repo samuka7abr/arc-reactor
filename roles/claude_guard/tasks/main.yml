@@ -1,5 +1,3 @@
-# Turn back on: claude_guard_enabled: true (defaults/main.yml or host_vars), or
-#   ansible-playbook site.yml --tags claude_guard -e claude_guard_enabled=true
 - name: Guard on
   when: claude_guard_enabled | bool
   block:
@@ -11,6 +9,24 @@
         owner: root
         group: root
         mode: "0755"
+
+    - name: Guard switch
+      become: true
+      ansible.builtin.copy:
+        src: guard
+        dest: /usr/local/bin/guard
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Guard log directory
+      become: true
+      ansible.builtin.file:
+        path: /var/log/claude-guard
+        state: directory
+        owner: "{{ vps_user }}"
+        group: root
+        mode: "0750"
 
     - name: Managed settings directory
       become: true
@@ -53,6 +69,7 @@
       loop:
         - { src: /etc/claude-code/managed-settings.json, name: managed-settings.json }
         - { src: /usr/local/bin/claude-guard, name: claude-guard }
+        - { src: /usr/local/bin/guard, name: guard }
       failed_when: false
 
     - name: No managed settings hooking the guard into every Claude Code account
@@ -61,8 +78,11 @@
         path: /etc/claude-code/managed-settings.json
         state: absent
 
-    - name: No guard script
+    - name: No guard scripts
       become: true
       ansible.builtin.file:
-        path: /usr/local/bin/claude-guard
+        path: "{{ item }}"
         state: absent
+      loop:
+        - /usr/local/bin/claude-guard
+        - /usr/local/bin/guard

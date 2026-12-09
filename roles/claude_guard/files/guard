@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+state_file=/etc/claude-code/break-glass
+log_dir=/var/log/claude-guard
+log_file=$log_dir/break-glass.log
+unit=claude-guard-rearm
+notify=/usr/local/bin/claude-guard-notify
+
+die() {
+  printf '%s\n' "$1" >&2
+  exit 1
+}
+
+usage() {
+  die 'Uso: sudo guard off [DUR] [--source telegram|terminal], sudo guard on [--reason expired|manual] ou guard status.'
+}
+
+require_root() {
+  (( EUID == 0 )) || die 'Use sudo para ligar ou desligar o guard.'
+}
+
+read_log() {
+  # The hook's user owns this directory. Never follow a link from it as root.
+  [[ -f $log_file ]] || return 0
+  dd if="$log_file" iflag=nofollow,nonblock status=none 2>/dev/null || true
+}
+
+show_status() {
+  local expires now remaining=0 lines
+  expires=$(sed -n 's/^expires=//p' "$state_file" 2>/dev/null) || expires=
+  now=$(date +%s)
+  lines=$(read_log | wc -l)
+  if [[ $expires =~ ^[0-9]{1,12}$ ]] && (( 10#$expires > now )); then
+    remaining=$(( (10#$expires - now + 59) / 60 ))
+    printf '🔓 guard desligado (%d min restantes). %d linhas no log da janela.\n' "$remaining" "$lines"
+  else
+    printf '🔒 guard ligado (0 min restantes). %d linhas no log da última janela.\n' "$lines"
+  fi
+}
+
+stop_timer() {
+  systemctl stop "$unit.timer" >/dev/null 2>&1 || true
+}
+
+open_window() (
+  local duration=$1 seconds=$2 source=$3 temp started expires until
+  flock -x 9
+  [[ -d $log_dir ]] || die 'O diretório do log do guard não existe.'
+  temp=$(mktemp -- "${state_file}.XXXXXX")
+  trap 'rm -f -- "$temp"' EXIT
+  started=$(date +%s)
+  expires=$(( started + seconds ))
+  until=$(date -d "@$expires" +%H:%M)
+  printf 'expires=%s\nsource=%s\nstarted=%s\n' "$expires" "$source" "$started" > "$temp"
+  chown root:root "$temp"
+  chmod 0644 "$temp"
+
+  # Retire the old timer and any invocation it queued before publishing a new window.
+  stop_timer
+  systemctl stop "$unit.service" >/dev/null 2>&1 || true
+  rm -f -- "$state_file"
+  if [[ -e $log_file || -L $log_file ]]; then
+    mv -fT -- "$log_file" "$log_file.1"
+  fi
+  if ! systemd-run --unit="$unit" --on-active="$duration" /usr/local/bin/guard on --reason expired >&2; then
+    die 'Não foi possível agendar o fim da janela. O guard está ligado.'
+  fi
+  mv -fT -- "$temp" "$state_file"
+  printf '🔓 guard desligado por %s (até %s, origem %s)\n' "$duration" "$until" "$source"
+)
+
+close_window() (
+  local reason=$1 lines
+  flock -x 9
+  # A timer that was already starting can get here after a manual rearm.
+  [[ $reason == expired && ! -e $state_file ]] && exit 0
+  rm -f -- "$state_file"
+  stop_timer
+  lines=$(read_log | wc -l)
+  printf '🔒 guard religado (%s) — %d comandos rodaram sem guard\n' "$reason" "$lines"
+  read_log | tail -n 20
+)
+
+case ${1:-} in
+  off)
+    shift
+    duration=30m
+    source=terminal
+    if (( $# )) && [[ $1 != --source ]]; then
+      duration=$1
+      shift
+    fi
+    if (( $# )); then
+      [[ $# == 2 && $1 == --source && $2 =~ ^(telegram|terminal)$ ]] || usage
+      source=$2
+    fi
+    if [[ ! $duration =~ ^0*([0-9]{1,3})([mh])$ ]]; then
+      die 'Duração inválida. Use Nm ou Nh, entre 1 minuto e 4 horas.'
+    fi
+    seconds=$(( 10#${BASH_REMATCH[1]} * 60 ))
+    if [[ ${BASH_REMATCH[2]} == h ]]; then
+      seconds=$(( seconds * 60 ))
+    fi
+    (( seconds >= 60 && seconds <= 14400 )) || die 'A duração deve ser entre 1 minuto e 4 horas.'
+    require_root
+    # Keep the switch and the hook's log append in the same window during rotation.
+    message=$(open_window "$duration" "$seconds" "$source" 9<"${state_file%/*}")
+    ;;
+  on)
+    shift
+    reason=manual
+    if (( $# )); then
+      [[ $# == 2 && $1 == --reason && $2 =~ ^(expired|manual)$ ]] || usage
+      reason=$2
+    fi
+    require_root
+    message=$(close_window "$reason" 9<"${state_file%/*}")
+    ;;
+  status)
+    (( $# == 1 )) || usage
+    if [[ -r ${state_file%/*} ]]; then
+      (flock -s 9; show_status) 9<"${state_file%/*}"
+    else
+      show_status
+    fi
+    exit 0
+    ;;
+  *) usage ;;
+esac
+
+[[ -n $message ]] || exit 0
+printf '%s\n' "$message"
+if [[ -x $notify ]] && ! "$notify" <<<"$message"; then
+  printf '%s\n' 'Não foi possível avisar no Telegram.' >&2
+fi
