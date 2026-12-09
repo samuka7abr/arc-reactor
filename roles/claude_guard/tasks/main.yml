@@ -1,26 +1,12 @@
-- name: Guard script
-  become: true
-  ansible.builtin.copy:
-    src: claude-guard
-    dest: /usr/local/bin/claude-guard
-    owner: root
-    group: root
-    mode: "0755"
-
-- name: Managed settings directory
+# The guard is retired: this role only removes what earlier runs installed.
+- name: No managed settings hooking the guard into every Claude Code account
   become: true
   ansible.builtin.file:
-    path: /etc/claude-code
-    state: directory
-    owner: root
-    group: root
-    mode: "0755"
+    path: /etc/claude-code/managed-settings.json
+    state: absent
 
-- name: Managed settings wire the guard into every Claude Code account
+- name: No guard script
   become: true
-  ansible.builtin.copy:
-    src: managed-settings.json
-    dest: /etc/claude-code/managed-settings.json
-    owner: root
-    group: root
-    mode: "0644"
+  ansible.builtin.file:
+    path: /usr/local/bin/claude-guard
+    state: absent
