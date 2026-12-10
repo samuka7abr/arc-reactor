@@ -14,7 +14,8 @@
   one (Claude only) and the reply becomes its next message. A button press
   picks that option in the open question, or sends the option's text.
 - /pausa <min> makes every ping silent for a while.
-- /guard controls and reports the Claude guard.
+- /guard controls and reports the Claude guard (also /guard_off, /guard_on, /guard_status).
+- /agente <prompt> starts a new Claude chat agent in ~/repos with that prompt.
 - Only accepts messages from TELEGRAM_OWNER_ID in a private chat.
 """
 import collections
@@ -1002,6 +1003,62 @@ def run_guard(args):
     return p.stdout.strip() or p.stderr.strip() or "Comando executado."
 
 
+AGENT_WORKSPACE = os.path.expanduser(os.environ.get("TG_AGENTS_WORKSPACE", "~/repos"))
+
+# Shown in Telegram's "/" menu. Menu commands cannot contain spaces, hence guard_off & co.
+BOT_COMMANDS = [
+    ("agente", "Dispara um agente novo: /agente <prompt>"),
+    ("guard_off", "Desliga o guard do Claude (padrão 30m): /guard_off 1h"),
+    ("guard_on", "Religa o guard do Claude"),
+    ("guard_status", "Mostra o estado do guard"),
+    ("pausa", "Silencia os avisos: /pausa 60"),
+    ("painel", "Recria o painel"),
+    ("help", "Ajuda"),
+]
+
+
+def register_commands():
+    r = tg("setMyCommands", commands=[{"command": c, "description": d} for c, d in BOT_COMMANDS])
+    if not r.get("ok"):
+        log("setMyCommands failed", r)
+
+
+def launch_agent(prompt):
+    """Start a Claude chat agent in the repos workspace. Returns (reply text, agent row or None)."""
+    try:
+        res = orca("agent", "launch", "--agent", "claude", "--worktree", f"path:{AGENT_WORKSPACE}",
+                   "--surface", "chat", "--prompt", prompt, timeout=90)
+    except OrcaError as e:
+        return f"O Orca recusou ({e.code}): {e}", None
+    except subprocess.TimeoutExpired:
+        return "O Orca demorou demais para responder. Confira o painel antes de tentar de novo.", None
+    except Exception as e:
+        return f"Falha ao disparar o agente: {e}", None
+
+    def find(d, key):
+        if isinstance(d, dict):
+            if d.get(key):
+                return d[key]
+            for v in d.values():
+                found = find(v, key)
+                if found:
+                    return found
+        elif isinstance(d, list):
+            for v in d:
+                found = find(v, key)
+                if found:
+                    return found
+        return None
+
+    session = find(res, "orcaSessionId")
+    kind = find(res, "kind") or "chat"
+    pane = find(res, "paneKey") or ""
+    if not session:
+        return "Agente disparado. Ele aparece no painel em instantes.", None
+    return (f"🚀 Agente disparado em ~/repos (<code>{esc(session[:8])}</code>). "
+            "Responda esta mensagem para falar com ele."), {"orcaSessionId": session, "kind": kind, "paneKey": pane}
+
+
 def deliver_text(session, kind, pane, text, watcher=None):
     if kind == "chat":
         orca("agent", "send", f"orca_session_id:{session}", "--text", text)
@@ -1340,8 +1397,9 @@ def handle_update(u, watcher):
              "• Cada aviso é um resumo curto do que o agente disse.\n"
              "• Responda um aviso com texto ou áudio para mandar ao agente; os botões escolhem opções.\n"
              "• /pausa 60 silencia por 60 min; /pausa 0 volta ao normal.\n"
-             "• /guard off 30m desliga o guard do Claude por 30 min. Sem duração, usa 30 min.\n"
-             "• /guard on religa o guard. /guard status mostra o estado atual.\n"
+             "• /agente <prompt> dispara um agente Claude novo em ~/repos com esse prompt.\n"
+             "• /guard_off 30m desliga o guard do Claude por 30 min (sem duração, 30 min; máx 4h).\n"
+             "• /guard_on religa o guard. /guard_status mostra o estado atual.\n"
              "• /painel recria o painel.")
         return
     if text in ("/painel", "/agentes"):
@@ -1349,8 +1407,21 @@ def handle_update(u, watcher):
         watcher.update_board(time.time(), force=True)
         return
     parts = text.split()
-    if parts and parts[0] == "/guard":
-        send(esc(clip(run_guard(parts[1:]), 600)), silent=True, reply_to=m["message_id"])
+    cmd = parts[0].split("@", 1)[0] if parts and parts[0].startswith("/") else ""
+    guard_alias = {"/guard_off": ["off"], "/guard_on": ["on"], "/guard_status": ["status"]}
+    if cmd == "/guard" or cmd in guard_alias:
+        args = guard_alias.get(cmd, []) + parts[1:]
+        send(esc(clip(run_guard(args), 600)), silent=True, reply_to=m["message_id"])
+        return
+    if cmd == "/agente":
+        prompt = text.split(None, 1)[1].strip() if len(parts) > 1 else ""
+        if not prompt:
+            send("Use /agente &lt;prompt&gt;.", silent=True, reply_to=m["message_id"])
+            return
+        reply, agent = launch_agent(prompt)
+        mid = send(reply, silent=True, reply_to=m["message_id"])
+        if agent:
+            remember(mid, agent)
         return
     if text.startswith("/pausa"):
         mins = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 60
@@ -1431,6 +1502,10 @@ def main():
     w = Watcher()
     threading.Thread(target=w.run, daemon=True).start()
     log("tg-agents-bot up")
+    try:
+        register_commands()
+    except Exception as e:
+        log("register_commands error", repr(e))
     inbound(w)
 
 
