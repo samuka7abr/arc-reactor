@@ -9,6 +9,7 @@
 - Every ping is a short pt-BR summary in a fixed format (decision, waiting,
   stuck, handoff, or just an update), written by `claude -p` (Sonnet, no tools).
   If the summary fails, the ping falls back to the raw text.
+  Agents started with /agente skip the summary: every ping carries their own text.
 - A reply to a ping is typed into that agent's terminal (or sent to the chat
   agent). If Orca already closed that terminal, the agent is resumed in a new
   one (Claude only) and the reply becomes its next message. A button press
@@ -324,9 +325,14 @@ def looks_stuck(msg):
     return any(rx.search(head) for rx in STUCK_RES)
 
 
-def done_text(a, run_seconds, stuck):
+def raw_agent(a):
+    """True for agents started with /agente: their pings carry the agent's own text, never a summary."""
+    return bool(kv_get(f"raw:{a.get('orcaSessionId')}"))
+
+
+def done_text(a, run_seconds, stuck, limit=700):
     """Ping text for a stopped agent: ✅ for a normal finish, ⚠️ when it says it got stuck."""
-    msg = clip(a.get("lastAssistantMessage") or "(sem mensagem final)", 700)
+    msg = clip(a.get("lastAssistantMessage") or "(sem mensagem final)", limit)
     took = f" <i>({minutes(run_seconds)})</i>" if run_seconds is not None and run_seconds >= 60 else ""
     head = header(a, "⚠️") + " — <b>parou com problema</b>" if stuck else header(a, "✅")
     return head + took + "\n\n" + esc(msg) + "\n\n<i>Responda para continuar.</i>"
@@ -510,7 +516,7 @@ def summary_input(a, state, menu, stuck, text, source):
 
 def summarize(a, state, menu, stuck, text, source):
     """Summary dict for an alert, or None (reason logged) when the raw-text ping must be used instead."""
-    if not SUMMARY_ON or not ((text or "").strip() or menu):
+    if not SUMMARY_ON or raw_agent(a) or not ((text or "").strip() or menu):
         return None
     t0 = time.time()
     try:
@@ -898,6 +904,9 @@ class Watcher:
         msg = a.get("lastAssistantMessage")
         if only_if_asks and self.sent_msg.get(sid) == msg:
             return
+        if raw_agent(a):  # /agente: always the full reply, even after a short run
+            self.sent_msg[sid] = msg
+            return remember(send(done_text(a, took, stuck, limit=3500)), a)
         s = summarize(a, "done", None, stuck, msg, "última mensagem do agente")
         alert = None
         if s:
@@ -1055,6 +1064,7 @@ def launch_agent(prompt):
     pane = find(res, "paneKey") or ""
     if not session:
         return "Agente disparado. Ele aparece no painel em instantes.", None
+    kv_set(f"raw:{session}", 1)
     return (f"🚀 Agente disparado em ~/repos (<code>{esc(session[:8])}</code>). "
             "Responda esta mensagem para falar com ele."), {"orcaSessionId": session, "kind": kind, "paneKey": pane}
 
