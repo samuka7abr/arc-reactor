@@ -44,6 +44,7 @@ O inventário local usa o usuário da sessão e roda o playbook na própria máq
 | `tg_agents` | Instala o bot de `bots/tg-agents/`. Depende do `whisper` para áudio. |
 | `account_watch` | Instala o vigia de contas de `bots/account-watch/` como serviço do usuário. As contas da rotação ficam em `account_watch_accounts` no `host_vars`. Usa os segredos do Telegram do `tg_agents`. |
 | `vault_index` | Busca semântica no vault do Obsidian: servidor de embeddings local (llama.cpp compilado para a CPU da VPS, modelo `bge-m3` q8_0, só em `127.0.0.1`) e o indexador com servidor MCP de `bots/vault-index/`, preso ao IP da tailnet. `--tags vault_embed` aplica só o servidor de embeddings. |
+| `deepseek` | Comando `deepseek`: Claude Code apontado para a API compatível com Anthropic do DeepSeek (`deepseek-v4-pro`, `deepseek-flash` como modelo rápido), com config própria em `~/.claude-deepseek`. A chave fica só na VPS em `~/.config/deepseek/env` (`DEEPSEEK_API_KEY=...`, modo 600). |
 
 ## Bots
 
