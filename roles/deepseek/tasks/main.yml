@@ -1,0 +1,14 @@
+# `deepseek`: Claude Code pointed at DeepSeek's Anthropic-compatible API.
+# The API key is never in the repo: put it on the VPS by hand in ~/.config/deepseek/env
+# (DEEPSEEK_API_KEY=sk-..., mode 0600). This role only creates the folder and the command.
+- name: DeepSeek config folder
+  ansible.builtin.file:
+    path: "{{ ansible_env.HOME }}/.config/deepseek"
+    state: directory
+    mode: "0700"
+
+- name: deepseek command
+  ansible.builtin.copy:
+    src: deepseek
+    dest: "{{ ansible_env.HOME }}/.local/bin/deepseek"
+    mode: "0755"

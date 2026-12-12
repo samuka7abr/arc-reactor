@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Claude Code on DeepSeek's Anthropic-compatible API.
+# The key lives only on this machine: ~/.config/deepseek/env with DEEPSEEK_API_KEY=sk-...
+# Model override: DEEPSEEK_MODEL / DEEPSEEK_SMALL_MODEL in the same file or the environment.
+set -euo pipefail
+
+env_file="${XDG_CONFIG_HOME:-$HOME/.config}/deepseek/env"
+if [[ ! -r $env_file ]]; then
+  echo "deepseek: create $env_file with DEEPSEEK_API_KEY=sk-... (chmod 600)" >&2
+  exit 1
+fi
+
+# Read KEY=value lines without sourcing the file.
+while IFS='=' read -r k v; do
+  case $k in
+    DEEPSEEK_API_KEY|DEEPSEEK_MODEL|DEEPSEEK_SMALL_MODEL)
+      v=${v%\"}; v=${v#\"}; v=${v%\'}; v=${v#\'}
+      [[ -n ${!k:-} ]] || printf -v "$k" '%s' "$v" ;;
+  esac
+done < <(grep -E '^[A-Z_]+=' "$env_file")
+
+if [[ -z ${DEEPSEEK_API_KEY:-} ]]; then
+  echo "deepseek: DEEPSEEK_API_KEY missing in $env_file" >&2
+  exit 1
+fi
+
+export ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
+export ANTHROPIC_AUTH_TOKEN=$DEEPSEEK_API_KEY
+export ANTHROPIC_MODEL=${DEEPSEEK_MODEL:-deepseek-v4-pro}
+export ANTHROPIC_DEFAULT_OPUS_MODEL=$ANTHROPIC_MODEL
+export ANTHROPIC_DEFAULT_SONNET_MODEL=$ANTHROPIC_MODEL
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=${DEEPSEEK_SMALL_MODEL:-deepseek-flash}
+export ANTHROPIC_SMALL_FAST_MODEL=$ANTHROPIC_DEFAULT_HAIKU_MODEL
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+# Own config dir so it never touches the Claude account logins. The guard still applies:
+# it lives in /etc/claude-code/managed-settings.json.
+export CLAUDE_CONFIG_DIR=${DEEPSEEK_CLAUDE_CONFIG_DIR:-$HOME/.claude-deepseek}
+unset ANTHROPIC_API_KEY DEEPSEEK_API_KEY
+
+exec "$HOME/.local/bin/claude" "$@"
