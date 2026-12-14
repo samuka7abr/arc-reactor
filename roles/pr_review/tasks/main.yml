@@ -1,37 +1,21 @@
-# PR review bot from bots/pr-review/: watches one Slack channel for pings to Samuel with a PR
-# link, reacts :eyes:, runs /code-review and posts the review (comment or approve, never
-# request changes). Config and secrets live only on the VPS in ~/.config/pr-review/env
-# (see bots/pr-review/env.example); the service stays stopped until that file exists.
+# `pr-review --review <PR url>`: reviews one PR with /code-review and posts the review with
+# fixed rules (comment on blockers, approve otherwise, never request changes). The Orca bot
+# "PR Reviewer" on this host calls it when Samuel is pinged with a PR link in Slack.
+# Config lives only on the VPS in ~/.config/pr-review/env (see bots/pr-review/env.example).
 - name: Config folder
   ansible.builtin.file:
     path: "{{ vps_home }}/.config/pr-review"
     state: directory
     mode: "0700"
 
-- name: Bot program
+- name: pr-review command
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/bots/pr-review/pr-review.py"
     dest: "{{ vps_home }}/.local/bin/pr-review"
     mode: "0755"
-  notify: Restart pr-review
 
-- name: Bot unit
-  ansible.builtin.template:
-    src: pr-review.service.j2
-    dest: "{{ vps_home }}/.config/systemd/user/pr-review.service"
-    mode: "0644"
-  notify: Restart pr-review
-
-- name: Config file present
-  ansible.builtin.stat:
-    path: "{{ vps_home }}/.config/pr-review/env"
-  register: pr_review_env
-
-- name: Bot enabled and running
-  ansible.builtin.systemd_service:
-    name: pr-review
-    scope: user
-    daemon_reload: true
-    enabled: true
-    state: started
-  when: pr_review_env.stat.exists
+# The first version was a Slack poller run as a user service; the Orca bot replaced it.
+- name: Old poller unit is gone
+  ansible.builtin.file:
+    path: "{{ vps_home }}/.config/systemd/user/pr-review.service"
+    state: absent

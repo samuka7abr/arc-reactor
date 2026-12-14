@@ -1,27 +1,23 @@
 #!/usr/bin/env python3
-"""PR review bot.
+"""pr-review: review one GitHub PR and post the review with fixed rules.
 
-Polls one Slack channel with Samuel's user token. When a message mentions him and carries a
-GitHub PR link, it reacts with :eyes:, runs Claude Code's /code-review on the PR (read-only,
-one Orca Claude account), and posts the review itself:
+    pr-review --review https://github.com/<owner>/<repo>/pull/<n>
+
+Runs Claude Code's /code-review on the PR (read-only, Sonnet on one Orca Claude account) and
+posts the review itself:
 
 - any blocking finding  -> COMMENT review (never REQUEST_CHANGES)
 - only nits / nothing   -> APPROVE, nits as comments
 - infra PR or own PR    -> COMMENT only, never APPROVE
 
-Slack reactions: :eyes: when it starts, then :github-changes-requested: (blocking finding),
-:github-approved: (approved), :white_check_mark: (no blockers, comment only) or :warning:.
+The Orca bot "PR Reviewer" calls this when Samuel is pinged with a PR link in Slack, then
+reacts with the emoji printed on the last line (`reaction: <name>`). Posting happens here,
+not in the agent, so the claude_guard ban on approvals by agents stays in place.
 
-The agent never posts: this program does, with fixed rules, so the claude_guard ban on
-approvals inside agents stays in place.
-
-Config (~/.config/pr-review/env, never in git):
-  SLACK_USER_TOKEN   xoxp-... (channels:history, groups:history, reactions:write)
-  PR_REVIEW_CHANNEL  channel id
+Config (~/.config/pr-review/env, read by this program, never in git):
   PR_REVIEW_ACCOUNT  Orca Claude account id (~/.config/orca/claude-profiles/<id>)
-Optional: PR_REVIEW_MODEL (sonnet), PR_REVIEW_LEVEL (high), PR_REVIEW_POLL (60),
-  PR_REVIEW_DRY_RUN=1 (log the review instead of posting / reacting).
-Test one PR without Slack: PR_REVIEW_DRY_RUN=1 PR_REVIEW_ACCOUNT=<id> pr-review --review <url>
+Optional: PR_REVIEW_MODEL (sonnet), PR_REVIEW_LEVEL (high), PR_REVIEW_DRY_RUN=1 (print the
+  review instead of posting).
 """
 import json
 import os
@@ -30,20 +26,28 @@ import shutil
 import subprocess
 import sys
 import time
-import urllib.parse
-import urllib.request
 
 HOME = os.path.expanduser("~")
-TOKEN = os.environ.get("SLACK_USER_TOKEN", "")
-CHANNEL = os.environ.get("PR_REVIEW_CHANNEL", "")
+
+
+def _load_env(path=os.path.join(HOME, ".config/pr-review/env")):
+    try:
+        with open(path) as f:
+            for line in f:
+                k, sep, v = line.strip().partition("=")
+                if sep and k.isidentifier() and not k.startswith("#"):
+                    os.environ.setdefault(k, v.strip().strip("'\""))
+    except OSError:
+        pass
+
+
+_load_env()
 ACCOUNT = os.environ.get("PR_REVIEW_ACCOUNT", "")
 MODEL = os.environ.get("PR_REVIEW_MODEL", "sonnet")
 LEVEL = os.environ.get("PR_REVIEW_LEVEL", "high")
-POLL = int(os.environ.get("PR_REVIEW_POLL", "60"))
 DRY = os.environ.get("PR_REVIEW_DRY_RUN") == "1"
 PROFILES = os.path.expanduser(os.environ.get("ORCA_CLAUDE_PROFILES", "~/.config/orca/claude-profiles"))
 CLAUDE = os.environ.get("CLAUDE_BIN", os.path.join(HOME, ".local/bin/claude"))
-STATE_DIR = os.path.join(HOME, ".local/state/pr-review")
 WORK = os.path.join(HOME, "pr-review")
 REVIEW_TIMEOUT = 45 * 60
 
@@ -53,72 +57,6 @@ INFRA_REPOS = {"terraform"}
 
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
-
-
-# ---------- Slack ----------
-
-def slack(method, **params):
-    data = urllib.parse.urlencode(params).encode()
-    req = urllib.request.Request(f"https://slack.com/api/{method}", data=data,
-                                 headers={"Authorization": f"Bearer {TOKEN}"})
-    for _ in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                body = json.load(r)
-        except urllib.error.HTTPError as e:
-            if e.code == 429:
-                time.sleep(int(e.headers.get("Retry-After", "30")))
-                continue
-            raise
-        return body
-    return {"ok": False, "error": "rate_limited"}
-
-
-def react(ts, name):
-    if DRY:
-        log(f"[dry] react :{name}: on {ts}")
-        return
-    r = slack("reactions.add", channel=CHANNEL, timestamp=ts, name=name)
-    if not r.get("ok") and r.get("error") != "already_reacted":
-        log("reactions.add failed:", r.get("error"))
-
-
-def unreact(ts, name):
-    if DRY:
-        return
-    slack("reactions.remove", channel=CHANNEL, timestamp=ts, name=name)
-
-
-# ---------- Telegram (failures only) ----------
-
-def notify(text):
-    bot, chat = os.environ.get("SAMUEL_AGENTS_BOT"), os.environ.get("TELEGRAM_OWNER_ID")
-    if not bot or not chat or DRY:
-        log("notify:", text)
-        return
-    try:
-        data = urllib.parse.urlencode({"chat_id": chat, "text": text, "disable_web_page_preview": "true"}).encode()
-        urllib.request.urlopen(f"https://api.telegram.org/bot{bot}/sendMessage", data=data, timeout=20)
-    except Exception as e:  # noqa: BLE001
-        log("telegram failed:", e)
-
-
-# ---------- state ----------
-
-def load_state():
-    try:
-        with open(os.path.join(STATE_DIR, "state.json")) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
-
-
-def save_state(st):
-    os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = os.path.join(STATE_DIR, "state.json.tmp")
-    with open(tmp, "w") as f:
-        json.dump(st, f)
-    os.replace(tmp, os.path.join(STATE_DIR, "state.json"))
 
 
 # ---------- GitHub ----------
@@ -263,10 +201,8 @@ def review(url, owner, repo, num, me_gh):
     return "approved" if event == "APPROVE" else "clean"
 
 
-# ---------- main loop ----------
-
 def final_reaction(outcomes):
-    """One reaction for the whole message, worst outcome wins."""
+    """Slack reaction for the outcomes of one message, worst outcome wins."""
     if "failed" in outcomes:
         return "warning"
     if "blocking" in outcomes:
@@ -277,66 +213,21 @@ def final_reaction(outcomes):
 
 
 def main():
-    missing = [k for k, v in {"SLACK_USER_TOKEN": TOKEN, "PR_REVIEW_CHANNEL": CHANNEL,
-                              "PR_REVIEW_ACCOUNT": ACCOUNT}.items() if not v]
-    if missing:
-        sys.exit(f"pr-review: missing {', '.join(missing)} in ~/.config/pr-review/env")
-    auth = slack("auth.test")
-    if not auth.get("ok"):
-        sys.exit(f"pr-review: slack auth.test failed: {auth.get('error')}")
-    me = auth["user_id"]
+    if len(sys.argv) != 3 or sys.argv[1] != "--review" or not PR_RE.search(sys.argv[2]):
+        sys.exit("usage: pr-review --review https://github.com/<owner>/<repo>/pull/<n>")
+    if not ACCOUNT:
+        sys.exit("pr-review: set PR_REVIEW_ACCOUNT in ~/.config/pr-review/env")
+    m = PR_RE.search(sys.argv[2])
     me_gh = run(["gh", "api", "user", "--jq", ".login"]).strip()
-    mention = f"<@{me}>"
-    st = load_state()
-    st.setdefault("oldest", f"{time.time():.6f}")  # first start: no backlog
-    st.setdefault("done", [])
-    save_state(st)
-    log(f"watching {CHANNEL} for {mention} as gh {me_gh}, model {MODEL}, level {LEVEL}, dry={DRY}")
-
-    while True:
-        try:
-            r = slack("conversations.history", channel=CHANNEL, oldest=st["oldest"], limit=100)
-            if not r.get("ok"):
-                log("conversations.history:", r.get("error"))
-            msgs = sorted(r.get("messages", []), key=lambda m: float(m["ts"]))
-            for m in msgs:
-                ts = m["ts"]
-                text = m.get("text", "")
-                if m.get("user") != me and mention in text:
-                    prs = list(dict.fromkeys(PR_RE.findall(text)))
-                    todo = [p for p in prs if f"{ts}:{'/'.join(p)}" not in st["done"]]
-                    if todo:
-                        react(ts, "eyes")
-                        outcomes = []
-                        for owner, repo, num in todo:
-                            url = f"https://github.com/{owner}/{repo}/pull/{num}"
-                            try:
-                                outcomes.append(review(url, owner, repo, num, me_gh))
-                            except Exception as e:  # noqa: BLE001
-                                outcomes.append("failed")
-                                log(f"review failed {url}: {e}")
-                                notify(f"pr-review falhou em {url}: {str(e)[:300]}")
-                            st["done"] = (st["done"] + [f"{ts}:{owner}/{repo}/{num}"])[-500:]
-                            save_state(st)
-                        react(ts, final_reaction(outcomes))
-                st["oldest"] = ts
-                save_state(st)
-        except Exception as e:  # noqa: BLE001
-            log("loop error:", e)
-        time.sleep(POLL)
-
-
-def review_one(url):
-    """`pr-review --review <url>`: review one PR without Slack (honours PR_REVIEW_DRY_RUN)."""
-    m = PR_RE.search(url)
-    if not m or not ACCOUNT:
-        sys.exit("usage: PR_REVIEW_ACCOUNT=<id> pr-review --review https://github.com/o/r/pull/N")
-    me_gh = run(["gh", "api", "user", "--jq", ".login"]).strip()
-    print(review(m.group(0), *m.groups(), me_gh))
+    try:
+        outcome = review(m.group(0), *m.groups(), me_gh)
+    except Exception as e:  # noqa: BLE001
+        print(f"error: {e}")
+        print("reaction: warning")
+        sys.exit(1)
+    print(f"outcome: {outcome}")
+    print(f"reaction: {final_reaction([outcome])}")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--review":
-        review_one(sys.argv[2])
-    else:
-        main()
+    main()

@@ -1,7 +1,0 @@
-- name: Restart pr-review
-  ansible.builtin.systemd_service:
-    name: pr-review
-    scope: user
-    daemon_reload: true
-    state: restarted
-  when: pr_review_env.stat.exists | default(false)
