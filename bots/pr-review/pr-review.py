@@ -9,6 +9,9 @@ one Orca Claude account), and posts the review itself:
 - only nits / nothing   -> APPROVE, nits as comments
 - infra PR or own PR    -> COMMENT only, never APPROVE
 
+Slack reactions: :eyes: when it starts, then :github-changes-requested: (blocking finding),
+:github-approved: (approved), :white_check_mark: (no blockers, comment only) or :warning:.
+
 The agent never posts: this program does, with fixed rules, so the claude_guard ban on
 approvals inside agents stays in place.
 
@@ -255,10 +258,23 @@ def review(url, owner, repo, num, me_gh):
     event = "COMMENT" if (blocking or infra or own) else "APPROVE"
     post_review(owner, repo, num, pr["headRefOid"], event, res.get("summary", ""), findings, files)
     log(f"{url}: {event} ({len(findings)} findings, infra={infra}, own={own})")
-    return event
+    if blocking:
+        return "blocking"
+    return "approved" if event == "APPROVE" else "clean"
 
 
 # ---------- main loop ----------
+
+def final_reaction(outcomes):
+    """One reaction for the whole message, worst outcome wins."""
+    if "failed" in outcomes:
+        return "warning"
+    if "blocking" in outcomes:
+        return "github-changes-requested"
+    if outcomes and all(o in ("approved", "skip") for o in outcomes) and "approved" in outcomes:
+        return "github-approved"
+    return "white_check_mark"
+
 
 def main():
     missing = [k for k, v in {"SLACK_USER_TOKEN": TOKEN, "PR_REVIEW_CHANNEL": CHANNEL,
@@ -291,18 +307,18 @@ def main():
                     todo = [p for p in prs if f"{ts}:{'/'.join(p)}" not in st["done"]]
                     if todo:
                         react(ts, "eyes")
-                        ok = True
+                        outcomes = []
                         for owner, repo, num in todo:
                             url = f"https://github.com/{owner}/{repo}/pull/{num}"
                             try:
-                                review(url, owner, repo, num, me_gh)
+                                outcomes.append(review(url, owner, repo, num, me_gh))
                             except Exception as e:  # noqa: BLE001
-                                ok = False
+                                outcomes.append("failed")
                                 log(f"review failed {url}: {e}")
                                 notify(f"pr-review falhou em {url}: {str(e)[:300]}")
                             st["done"] = (st["done"] + [f"{ts}:{owner}/{repo}/{num}"])[-500:]
                             save_state(st)
-                        react(ts, "white_check_mark" if ok else "warning")
+                        react(ts, final_reaction(outcomes))
                 st["oldest"] = ts
                 save_state(st)
         except Exception as e:  # noqa: BLE001
