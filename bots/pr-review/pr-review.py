@@ -48,39 +48,6 @@ PR_RE = re.compile(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
 INFRA_RE = re.compile(r"(\.tf$|\.tfvars$|\.hcl$|(^|/)atlantis\.ya?ml$|^eng/infra/|(^|/)terraform/)")
 INFRA_REPOS = {"terraform"}
 
-SCHEMA = {
-    "type": "object",
-    "properties": {
-        "summary": {"type": "string"},
-        "findings": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "file": {"type": "string"},
-                    "line": {"type": "integer"},
-                    "severity": {"type": "string", "enum": ["blocking", "nit"]},
-                    "body": {"type": "string"},
-                },
-                "required": ["file", "severity", "body"],
-            },
-        },
-    },
-    "required": ["summary", "findings"],
-}
-
-INSTRUCTIONS = """You are reviewing a pull request for Samuel. You only read: never run `gh pr review`,
-`gh pr comment`, `gh pr merge` or any GitHub write, and never push. The caller posts the review.
-When the review is done, return the structured output:
-- summary: 1-3 sentences in English on what the PR does and the overall verdict.
-- findings: every finding worth telling the author. severity "blocking" = a real bug, security
-  issue, data loss or broken contract that must be fixed before merge; anything else
-  (style, naming, small cleanups, suggestions, pre-existing issues) is "nit".
-  file is the repo-relative path, line the line in the PR's new version, body a short comment
-  in English addressed to the author, plain and specific.
-Do not invent findings to fill the list; an empty list is fine."""
-
-
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
@@ -183,15 +150,36 @@ def cleanup(base, wt):
     shutil.rmtree(wt, ignore_errors=True)
 
 
+def parse_findings(result):
+    """/code-review in -p mode is a local command: `result` is a JSON list of findings,
+    usually in a ```json fence, each with file, line, summary, failure_scenario, severity
+    (important | pre_existing | nit)."""
+    m = re.search(r"```(?:json)?\s*(.*?)```", result or "", re.S)
+    raw = json.loads(m.group(1) if m else (result or "[]"))
+    if isinstance(raw, dict):
+        raw = raw.get("findings", [])
+    out = []
+    for f in raw:
+        body = f.get("summary", "").strip()
+        if f.get("failure_scenario"):
+            body += f"\n\nScenario: {f['failure_scenario'].strip()}"
+        try:
+            line = int(f.get("line") or 0)
+        except (TypeError, ValueError):
+            line = 0
+        out.append({"file": f.get("file", ""), "line": line, "body": body,
+                    "severity": "blocking" if f.get("severity") == "important" else "nit"})
+    return out
+
+
 def claude_review(url, wt):
     env = dict(os.environ)
     for k in ("SLACK_USER_TOKEN", "SAMUEL_AGENTS_BOT", "SAMUEL_TASKS_BOT", "ANTHROPIC_API_KEY"):
         env.pop(k, None)
     env["CLAUDE_CONFIG_DIR"] = os.path.join(PROFILES, ACCOUNT, "home")
+    # No --comment / --fix: /code-review only reports. Posting stays with this program.
     cmd = [CLAUDE, "-p", f"/code-review {LEVEL} {url}",
            "--model", MODEL,
-           "--append-system-prompt", INSTRUCTIONS,
-           "--json-schema", json.dumps(SCHEMA),
            "--output-format", "json",
            "--permission-mode", "bypassPermissions",
            "--disallowedTools", "Bash(gh pr review:*)", "Bash(gh pr comment:*)", "Bash(gh pr merge:*)",
@@ -202,22 +190,21 @@ def claude_review(url, wt):
         out = json.loads(p.stdout)
     except ValueError:
         raise RuntimeError(f"claude exit {p.returncode}: {(p.stderr or p.stdout).strip()[-400:]}")
-    if out.get("is_error"):
+    if out.get("is_error") or out.get("subtype") != "success":
         raise RuntimeError(f"claude: {str(out.get('result'))[:400]}")
-    res = out.get("structured_output")
-    if res is None:
-        res = json.loads(out.get("result") or "{}")
-    if "findings" not in res:
-        raise RuntimeError("claude returned no findings field")
-    return res
+    try:
+        findings = parse_findings(out.get("result"))
+    except ValueError:
+        raise RuntimeError(f"unreadable /code-review result: {str(out.get('result'))[:300]}")
+    return {"summary": "", "findings": findings}
 
 
 def post_review(owner, repo, num, head, event, summary, findings, files):
     blocking = [f for f in findings if f["severity"] == "blocking"]
     nits = [f for f in findings if f["severity"] != "blocking"]
-    head_line = {"APPROVE": "LGTM.", "COMMENT": "Comments below."}[event]
+    head_line = {"APPROVE": "LGTM, no blockers found.", "COMMENT": "Found blocking issues, see the comments."}[event]
     if event == "COMMENT" and not blocking:
-        head_line = "No blockers found; leaving comments only (infra or own PR, no approval from the bot)."
+        head_line = "No blockers found; comments only (infra or own PR, so no approval)."
     body = [f"{head_line} {summary}".strip()]
     inline, loose = [], []
     for f in blocking + nits:
