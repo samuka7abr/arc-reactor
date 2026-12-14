@@ -1,6 +1,7 @@
-# `deepseek`: Claude Code pointed at DeepSeek's Anthropic-compatible API.
+# `deepseek`: Claude Code pointed at DeepSeek's Anthropic-compatible API, plus the Pi agent
+# on DeepSeek for Orca.
 # The API key is never in the repo: put it on the VPS by hand in ~/.config/deepseek/env
-# (DEEPSEEK_API_KEY=sk-..., mode 0600). This role only creates the folder and the command.
+# (DEEPSEEK_API_KEY=sk-..., mode 0600). Claude Code and Pi both read it from there.
 - name: DeepSeek config folder
   ansible.builtin.file:
     path: "{{ ansible_env.HOME }}/.config/deepseek"
@@ -12,3 +13,53 @@
     src: deepseek
     dest: "{{ ansible_env.HOME }}/.local/bin/deepseek"
     mode: "0755"
+
+# Pi, so Orca can run agents and bots on DeepSeek (`--agent pi --model deepseek/deepseek-v4-pro`).
+# Pi is not a Claude Code agent: the claude_guard hook does not cover it, like Codex.
+- name: Pi folder
+  ansible.builtin.file:
+    path: "{{ pi_dir }}/{{ pi_version }}"
+    state: directory
+    mode: "0755"
+
+- name: Pi release archive
+  ansible.builtin.get_url:
+    url: "https://github.com/earendil-works/pi/releases/download/v{{ pi_version }}/pi-linux-x64.tar.gz"
+    dest: "{{ pi_dir }}/pi-{{ pi_version }}-linux-x64.tar.gz"
+    checksum: "sha256:{{ pi_sha256 }}"
+    mode: "0644"
+
+- name: Pi unpacked
+  ansible.builtin.unarchive:
+    src: "{{ pi_dir }}/pi-{{ pi_version }}-linux-x64.tar.gz"
+    dest: "{{ pi_dir }}/{{ pi_version }}"
+    remote_src: true
+    creates: "{{ pi_dir }}/{{ pi_version }}/pi/pi"
+
+- name: pi command
+  ansible.builtin.file:
+    src: "{{ pi_dir }}/{{ pi_version }}/pi/pi"
+    dest: "{{ vps_home }}/.local/bin/pi"
+    state: link
+    force: true
+
+- name: Pi agent folder
+  ansible.builtin.file:
+    path: "{{ vps_home }}/.pi/agent"
+    state: directory
+    mode: "0700"
+
+# The key is not copied: Pi runs the `!` command and reads it from ~/.config/deepseek/env.
+# Created once; logins added later with Pi's /login stay.
+- name: Pi DeepSeek credential
+  ansible.builtin.copy:
+    content: |
+      {
+        "deepseek": {
+          "type": "api_key",
+          "key": "!sed -n 's/^DEEPSEEK_API_KEY=//p' {{ vps_home }}/.config/deepseek/env"
+        }
+      }
+    dest: "{{ vps_home }}/.pi/agent/auth.json"
+    mode: "0600"
+    force: false

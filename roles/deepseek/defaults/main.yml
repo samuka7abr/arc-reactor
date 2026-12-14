@@ -1,0 +1,5 @@
+# Pi coding agent (github.com/earendil-works/pi), standalone linux-x64 build: the npm package
+# needs Node >= 22.19 and the VPS has Node 20. Bump both lines together (SHA256SUMS of the release).
+pi_version: "1.10.0"
+pi_sha256: 9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82
+pi_dir: "{{ vps_home }}/.local/share/pi"
