@@ -174,8 +174,28 @@ class OrcaError(RuntimeError):
         self.code = code
 
 
+_bot_names = {"at": 0.0, "names": set()}
+
+
+def bot_names():
+    """Names of the Orca bots on this host, refreshed every 5 min. Bots run their own
+    automations and report where they were woken, so their chats never go to Telegram."""
+    if time.time() - _bot_names["at"] > 300:
+        try:
+            _bot_names["names"] = {b.get("name") for b in orca("bot", "list").get("bots", [])}
+        except (OrcaError, OSError, subprocess.TimeoutExpired) as e:
+            log(f"bot list failed: {e}")
+        _bot_names["at"] = time.time()
+    return _bot_names["names"]
+
+
+def is_bot_chat(agent):
+    return (str(agent.get("worktreeId", "")).startswith("folder:")
+            and agent.get("workspace") in bot_names())
+
+
 def list_agents():
-    return orca("agent", "list").get("agents", [])
+    return [a for a in orca("agent", "list").get("agents", []) if not is_bot_chat(a)]
 
 
 def terminal_for(pane):
