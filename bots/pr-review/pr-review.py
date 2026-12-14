@@ -10,8 +10,8 @@ posts the review itself:
 - only nits / nothing   -> APPROVE, nits as comments
 - infra PR or own PR    -> COMMENT only, never APPROVE
 
-The Orca bot "PR Reviewer" calls this when Samuel is pinged with a PR link in Slack, then
-reacts with the emoji printed on the last line (`reaction: <name>`). Posting happens here,
+The Orca bot "PR Reviewer" calls this for every message with a PR link in the review channel,
+then reacts with the emoji printed on the last line (`reaction: <name>`). Posting happens here,
 not in the agent, so the claude_guard ban on approvals by agents stays in place.
 
 Config (~/.config/pr-review/env, read by this program, never in git):

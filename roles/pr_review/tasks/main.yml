@@ -1,6 +1,6 @@
 # `pr-review --review <PR url>`: reviews one PR with /code-review and posts the review with
 # fixed rules (comment on blockers, approve otherwise, never request changes). The Orca bot
-# "PR Reviewer" on this host calls it when Samuel is pinged with a PR link in Slack.
+# "PR Reviewer" on this host calls it for every message with a PR link in the review channel.
 # Config lives only on the VPS in ~/.config/pr-review/env (see bots/pr-review/env.example).
 - name: Config folder
   ansible.builtin.file:
