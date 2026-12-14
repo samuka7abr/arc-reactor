@@ -16,3 +16,4 @@
     - { role: account_watch, tags: [account_watch] }
     - { role: vault_index, tags: [vault_index] }
     - { role: deepseek, tags: [deepseek] }
+    - { role: pr_review, tags: [pr_review] }
